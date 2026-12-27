@@ -7,6 +7,8 @@
 # and each forward scores one member.
 # Start the same OUT on every node. Rank 0 evaluates.
 set -uo pipefail
+SEED="${SEED:-42}"
+TOKEN_CLIP="${TOKEN_CLIP:-0.05}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$ROOT/.." && pwd)"
@@ -14,12 +16,18 @@ VENV="${VENV:-$REPO/.venv}"
 EVAL_VENV="${EVAL_VENV:-$VENV}"
 MODEL="${MODEL:-Qwen/Qwen3-4B}"
 OUT="${OUT:-$ROOT/outputs}"
-RUN_CONFIG="${RUN_CONFIG:-qwen34b_eggroll_clip_pop1024}"
+RUN_CONFIG="${RUN_CONFIG:-qwen34b_eggroll_clip${TOKEN_CLIP}_pop1024_seed${SEED}}"
 NNODES="${NNODES:-2}"
 NPROC="${NPROC:-8}"
 NODE_RANK="${NODE_RANK:-0}"
 MASTER_ADDR="${MASTER_ADDR:-}"
 PER_DEVICE_BATCH="${PER_DEVICE_BATCH:-2}"
+TRAIN_WORLD_SIZE=$((NNODES * NPROC))
+if (( TRAIN_WORLD_SIZE < 1 || PER_DEVICE_BATCH < 1 || 32 % (TRAIN_WORLD_SIZE * PER_DEVICE_BATCH) != 0 )); then
+  echo "32 prompts must divide by NNODES * NPROC * PER_DEVICE_BATCH." >&2
+  exit 1
+fi
+GRAD_ACCUM=$((32 / (TRAIN_WORLD_SIZE * PER_DEVICE_BATCH)))
 PORT="${MAIN_PROCESS_PORT:-12954}"
 SAVE_STEPS="${SAVE_STEPS:-25}"
 ES_WAVE_SIZE="${ES_WAVE_SIZE:-4}"
@@ -39,8 +47,8 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"
 # FP32 masters stay on CPU, and the teacher is off the GPU during member scoring,
 # so the table run uses a prompt batch of 2. Members stay one-per-forward.
-export ES_TEACHER_MICROBATCH="${ES_TEACHER_MICROBATCH:-4}"
-export ES_PROMPT_MICROBATCH="${ES_PROMPT_MICROBATCH:-4}"
+export ES_TEACHER_MICROBATCH="${ES_TEACHER_MICROBATCH:-1}"
+export ES_PROMPT_MICROBATCH="${ES_PROMPT_MICROBATCH:-1}"
 
 PYTHON_BIN="${PYTHON_BIN:-$VENV/bin/python}"
 ACCELERATE_BIN="${ACCELERATE_BIN:-$VENV/bin/accelerate}"
@@ -61,6 +69,7 @@ date -Is > "$EXP/pipeline-start.txt"
   echo "VENV=$VENV"
   echo "EVAL_VENV=$EVAL_VENV"
   echo "MODEL=$MODEL"
+  echo "SEED=$SEED"
   echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
   echo "OUT=$OUT"
   echo "RUN_CONFIG=$RUN_CONFIG"
@@ -70,10 +79,11 @@ date -Is > "$EXP/pipeline-start.txt"
   echo "MASTER_ADDR=$MASTER_ADDR"
   echo "ES_POPULATION=1024"
   echo "ES_PROMPTS_PER_STEP=32"
-  echo "JSD_TOKEN_CLIP=0.05"
+  echo "JSD_TOKEN_CLIP=$TOKEN_CLIP"
   echo "ES_TEACHER_MICROBATCH=$ES_TEACHER_MICROBATCH"
   echo "ES_PROMPT_MICROBATCH=$ES_PROMPT_MICROBATCH"
   echo "ES_WAVE_SIZE=$ES_WAVE_SIZE"
+  echo "GRADIENT_ACCUMULATION_STEPS=$GRAD_ACCUM"
 } > "$EXP/allocation.txt"
 cp -a "$0" "$EXP/train_qwen3_4b.sh"
 
@@ -116,7 +126,7 @@ cd "$ROOT"
     --model_name_or_path "$MODEL" \
     --learning_rate 0.2 \
     --per_device_train_batch_size "$PER_DEVICE_BATCH" \
-    --gradient_accumulation_steps 1 \
+    --gradient_accumulation_steps "$GRAD_ACCUM" \
     --ddp_find_unused_parameters True \
     --output_dir "$OUT" \
     --run_config "$RUN_CONFIG" \
@@ -126,19 +136,22 @@ cd "$ROOT"
     --logging_steps 1 \
     --attn_implementation "$ATTN" \
     --torch_dtype bfloat16 \
-    --max_length 20000 \
+    --max_length 18976 \
     --beta 0 \
     --temperature 1.1 \
-    --top_p 1.0 \
-    --top_k 0 \
+    --top_p 0.95 \
+    --top_k 20 \
     --lmbda 1 \
-    --jsd_token_clip 0.05 \
+    --jsd_token_clip "$TOKEN_CLIP" \
     --use_es \
     --es_population 1024 \
     --es_prompts_per_step 32 \
     --es_wave_size "$ES_WAVE_SIZE" \
     --es_sigma 1e-3 \
     --es_rank 1 \
+    --seed "$SEED" \
+    --data_seed "$SEED" \
+    --es_seed "$SEED" \
     --es_lr_scale 0.2 \
     --wandb_project OPSD \
     "${RESUME_ARGS[@]}"

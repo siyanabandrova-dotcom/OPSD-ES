@@ -1,0 +1,191 @@
+# Matched two-seed experiments
+
+This protocol trains Qwen3-1.7B and Qwen3-4B Instruct with four methods and
+seeds **42 and 43**: **16 training runs**, plus two base-model evaluations.
+The main reported checkpoint is step 100. The original best-of-25/50/75/100
+table is also available, explicitly as selection on the test benchmarks.
+See [BENCHMARKS.md](BENCHMARKS.md) for measured radicho timings and the A100
+budget scenarios. The full suite has not been established to fit within $2,000.
+
+## Shared training settings
+
+| Setting | All trained configurations |
+|---|---|
+| Dataset | `siyanzhao/Openthoughts_math_30k_opsd`, train |
+| Updates / prompts per update | 100 / 32 |
+| Maximum completion length | 1024 |
+| Maximum prompt length | 18976 (prompt + completion at most 20000) |
+| Temperature / top-p / top-k | 1.1 / 0.95 / 20 |
+| Student thinking | Off |
+| Teacher, where used | Frozen initial policy, reference solution provided, thinking on |
+| Training seeds | 42, 43 (including the separate ES noise seed) |
+| Checkpoints | 25, 50, 75, 100 |
+
+| Method | Population | Generations per prompt | Update | Clipping |
+|---|---:|---:|---|---|
+| EggRoll | 1024 | 32, from distinct perturbed members | ES scale 0.2, sigma 0.001, rank 1 | Not applicable to correctness reward |
+| OPSD-ES | 1024 | 1, shared across all members | ES scale 0.2, sigma 0.001, rank 1 | 0.05 |
+| OPSD-ES no clip | 1024 | 1, shared across all members | Same as OPSD-ES | Disabled |
+| Gradient OPSD | Not applicable | 1 | AdamW 5e-6; LoRA rank 64, alpha 128; max grad norm 0.1 | 0.05 |
+
+All methods use 32 tasks per update. Population size is not effective batch size.
+Gradient OPSD trains the `q_proj k_proj v_proj o_proj gate_proj up_proj down_proj`
+LoRA adapters. Its teacher disables the adapters. ES updates the corresponding
+full Linear weights. The methods have different computation costs and trainable
+parameterizations; this is not an isolated comparison of optimizers or an
+equal-compute experiment. Different trainers can order/sample data differently
+even with the same seed. The clip/no-clip pair uses the same trainer and settings.
+
+The gradient settings above match the local canonical gradient launchers (including
+`--fixed_teacher`); they are explicit settings for these new runs, not proof of
+the provenance of previously published numbers. Training uses Hugging Face
+generation rather than colocated vLLM to leave memory for 4B on 40 GB GPUs.
+
+## Environment
+
+Use Python 3.11 and a CUDA driver compatible with the selected PyTorch/vLLM wheels:
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/pip install -r requirements-matched.txt
+.venv/bin/pip install flash-attn==2.8.3 --no-build-isolation
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Use a fresh environment: this DDP protocol does not require DeepSpeed. An unrelated
+broken DeepSpeed installation can prevent Accelerate from starting.
+
+Flash Attention installation may require a CUDA toolkit. `--attn sdpa` is an
+alternative; benchmark it before budgeting. All runs must use the same chosen
+backend. A100 timing has not been measured on the radicho server (which has
+RTX 4090 GPUs). Do not treat a successful 24 GB benchmark at smaller workload
+as verification of every full 40 GB configuration.
+
+Reserve ample host RAM for teacher caches and CPU master weights; for an
+8-GPU 4B ES node, 512 GB is a prudent starting allocation to verify in the pilot.
+Allow roughly 1 TB of disk for the suite and converted evaluation checkpoints,
+depending on checkpoint contents. `*-timing.json` records compute time, not
+storage or idle instance billing.
+
+## Run on one machine with eight GPUs
+
+Inspect the complete commands first (no allocation, model load or output writes):
+
+```bash
+.venv/bin/python experiments/run_suite.py --gpus 8 --eval-gpus 2 --dry-run
+```
+
+Train all 16 configurations sequentially:
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+.venv/bin/python experiments/run_suite.py --phase train --gpus 8 \
+  --run-root /path/to/experiment-storage/matched
+```
+
+Then evaluate on a two-GPU allocation with access to the same storage. Release
+the training allocation first so idle rented GPUs do not inflate the bill:
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1
+.venv/bin/python experiments/run_suite.py --phase eval --eval-gpus 2 \
+  --run-root /path/to/experiment-storage/matched
+```
+
+For training and evaluation in one invocation, use `--phase both` with enough
+visible GPUs for training; it evaluates on the first `--eval-gpus` GPUs.
+The evaluation GPU count defaults to two. TP=8 is also configurable, but has
+not been shown to reduce GPU-hours for these small models.
+
+Default evaluation is the original protocol: thinking on, Avg@12, temperature
+1.0, top-p 0.95, top-k disabled, 38,912 maximum new tokens, all three datasets.
+Evaluation seed 1234 is fixed across all methods and training seeds. Base models
+are evaluated once each, not retrained or duplicated for each training seed.
+
+Monitor each run's `train-rank0.log` and `eval-*.log`. The driver prints the exact
+command; subprocess output is stored in these files. Each run also records
+`experiment.json`, the git revision, package versions, training arguments and
+wall-clock/GPU-hour timing. Completed compatible phases are skipped. A failed
+or mismatched training run is not silently overwritten: use a new run root and
+retain the failed run's logs. There is no automatic training resume in this driver.
+
+To run a single configuration:
+
+```bash
+.venv/bin/python experiments/run.py --size 1.7b --method es --seed 42 \
+  --gpus 8 --eval-gpus 2 --run-root /path/to/experiment-storage/matched
+```
+
+Methods: `eggroll`, `es`, `es-no-clip`, `gradient`; sizes: `1.7b`, `4b`.
+Clip and no-clip must have the same seed, hardware, microbatches and all other
+settings. `--token-clip 0` now disables clipping in the direct trainer; older
+versions of the direct trainer incorrectly clipped at zero with that argument.
+
+## Two-node 4B training (optional)
+
+Use the same shared output filesystem on both nodes. Start the same single-run
+command on each, changing only `--node-rank`. For example:
+
+```bash
+# First node; use --node-rank 1 on the second node.
+.venv/bin/python experiments/run.py --size 4b --method es --seed 42 \
+  --phase train --nodes 2 --gpus 8 --node-rank 0 --master-addr FIRST_NODE_IP \
+  --run-root /shared/matched
+```
+
+After both nodes finish, release the second rented node and evaluate on the first:
+
+```bash
+.venv/bin/python experiments/run.py --size 4b --method es --seed 42 \
+  --phase eval --eval-gpus 2 --run-root /shared/matched
+```
+
+If GPU peer-to-peer or InfiniBand is unavailable, set `NCCL_P2P_DISABLE=1` and
+`NCCL_IB_DISABLE=1`. Do not disable fast interconnects on hardware that supports
+them. Timing recorded on rank 0 already counts all training GPUs; do not sum
+the per-node timing files again.
+
+## Pilot and reporting
+
+Small training probe, without checkpoint writes or evaluation:
+
+```bash
+.venv/bin/python experiments/run.py --size 1.7b --method es --gpus 2 \
+  --population 64 --prompts 32 --wave-members 4 --prompt-microbatch 2 \
+  --steps 2 --phase train --skip-save --run-root /path/to/pilot
+```
+
+This reduced population is for timing only. Production remains 1024. Benchmark
+the production population and long examples on A100 before committing to all runs.
+Keep pilot outputs under a separate root. Evaluation probes can use
+`--eval-num-samples 2 --eval-datasets aime24`; do not include these partial
+evaluations in result tables.
+
+```bash
+.venv/bin/python experiments/report.py /path/to/experiment-storage/matched
+.venv/bin/python experiments/report.py /path/to/experiment-storage/matched --best
+```
+
+The report prints each seed, mean ± sample standard deviation, and the paired
+clip-minus-no-clip difference. Two seeds give limited evidence about variance.
+Both reports fail with an explicit incomplete message when required results are
+missing. Partial evaluation probes are rejected. Compare accuracy alongside
+GPU-hours; neither the sample counts nor the learning rates are numerically
+equalized between different algorithms.
+
+## Lower-cost evaluation option
+
+Decide the reporting protocol before looking at the results. To keep all 16
+trainings and clipping ablations but evaluate only the predetermined final
+checkpoint, add `--eval-steps 100` to the evaluation command:
+
+```bash
+.venv/bin/python experiments/run_suite.py --phase eval --eval-gpus 2 \
+  --eval-steps 100 --run-root /path/to/experiment-storage/matched
+.venv/bin/python experiments/report.py /path/to/experiment-storage/matched
+```
+
+This reduces evaluation from 198 to 54 dataset jobs including the base models.
+It does not reduce training or change the training hyperparameters. Intermediate
+checkpoints remain available for later evaluation. Do not mix this fixed-step
+comparison with numbers selected from the best of four test checkpoints.

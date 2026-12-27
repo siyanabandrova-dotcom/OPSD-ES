@@ -14,6 +14,7 @@
 
 import copy
 import os
+import time
 import random
 import textwrap
 import warnings
@@ -850,7 +851,12 @@ class OPSDTrainer(SFTTrainer):
                     )
                 examples = examples[:n_keep]
             n_prompts = len(examples)
+            torch.cuda.synchronize()
+            teacher_started = time.perf_counter()
             micros = self._build_es_microbatches(examples, device)
+            torch.cuda.synchronize()
+            teacher_seconds = time.perf_counter() - teacher_started
+            scoring_started = time.perf_counter()
             # Teacher log-probs are already on CPU. The frozen copy is idle for the member loop.
             if self.teacher_model is not None:
                 self.teacher_model.to("cpu")
@@ -896,11 +902,24 @@ class OPSDTrainer(SFTTrainer):
                 self.eggroll.clear()
             del micros
 
+            torch.cuda.synchronize()
+            scoring_seconds = time.perf_counter() - scoring_started
+            update_started = time.perf_counter()
             kl_global = self._gather_sharded_member_scores(local_kl, pair_start, pair_end, n_pairs)
             raw_fitness = -kl_global
             hat_w = convert_prompt_centered_fitnesses(raw_fitness)
             self.eggroll.apply_antithetic_update(hat_w, epoch)
             self._assert_center_fingerprint(device)
+            torch.cuda.synchronize()
+            if self.accelerator.is_main_process:
+                import json
+                from pathlib import Path
+                path = Path(self.args.output_dir)
+                path.mkdir(parents=True, exist_ok=True)
+                with (path / "es-phase-timings.jsonl").open("a") as f:
+                    f.write(json.dumps({"step": epoch + 1, "prompts": n_prompts, "population": pop,
+                        "teacher_seconds": teacher_seconds, "scoring_seconds": scoring_seconds,
+                        "update_seconds": time.perf_counter() - update_started}) + "\n")
             if self.use_vllm:
                 self._move_model_to_vllm()
                 self._last_vllm_sync_step = int(self.state.global_step)

@@ -1,0 +1,163 @@
+{
+  "hardware": {
+    "server": "radicho",
+    "gpu": "RTX 4090 24 GB",
+    "gpu_count": 2,
+    "training_probe_date": "2026-12-27/28 Europe/Sofia",
+    "a100_measured": false
+  },
+  "es_1_7b": {
+    "center_kl_evaluations": 0,
+    "center_norm": 1310.5172770502743,
+    "center_rollouts": 32,
+    "center_sync_error": 0.0,
+    "completion_clip_rate": 0.375,
+    "completion_tokens_max": 1024,
+    "completion_tokens_mean": 718.21875,
+    "elapsed_seconds": 127.69829893112183,
+    "fitness_prompt_reduction": "mean_per_population_member",
+    "improvement_fitness_mean": -0.004052141681313515,
+    "improvement_fitness_std": 0.008127807639539242,
+    "local_population_members_per_gpu": 32,
+    "normalized_fitness_std": 0.16830934584140778,
+    "paired_loss_gap_abs_mean": 0.0018576809670776129,
+    "pairs": 32,
+    "peak_gpu_memory_bytes": 18338477056,
+    "perturbation_likelihood_evaluations": 2048,
+    "perturbed_clipped_loss_mean": 0.004052141681313515,
+    "perturbed_clipped_loss_std": 0.008127807639539242,
+    "perturbed_true_kl_mean": 0.2640574872493744,
+    "population_estimator_scale": 0.025,
+    "population_members": 64,
+    "population_normalization_n": 64,
+    "population_waves_per_gpu": 8,
+    "relative_update_norm": 0.0006366809896499092,
+    "rollout_seconds": 76.62548446655273,
+    "scoring_seconds": 47.09646654129028,
+    "step": 1,
+    "step_seconds": 127.69803524017334,
+    "steps": 1,
+    "teacher_cache_population_reuses": 32,
+    "teacher_cache_sync_error": 0.0,
+    "teacher_seconds": 3.558753252029419,
+    "teacher_trajectory_evaluations": 32,
+    "tensorized_members_per_gpu": 4,
+    "update_norm": 0.8343814369056728,
+    "update_seconds": 0.41748666763305664
+  },
+  "eggroll_1_7b": {
+    "center_norm": 1310.5259570331361,
+    "center_sync_error": 0.0,
+    "completion_clip_rate": 0.390625,
+    "completion_tokens_max": 1024,
+    "completion_tokens_mean": 672.90625,
+    "elapsed_seconds": 155.78297924995422,
+    "fitness_prompt_reduction": "center_within_prompt_group",
+    "formatted_rate": 0.6171875,
+    "generate_batch_size": 32,
+    "local_population_members_per_gpu": 128,
+    "member_rollouts": 256,
+    "members_per_prompt": 32,
+    "normalized_fitness_std": 0.5944231152534485,
+    "paired_reward_gap_abs_mean": 0.203125,
+    "pairs": 128,
+    "peak_gpu_memory_bytes": 13960799744,
+    "population_estimator_scale": 0.0125,
+    "population_members": 256,
+    "population_normalization_n": 256,
+    "population_waves_per_gpu": 1,
+    "relative_update_norm": 0.00369768955585439,
+    "reward_mean": 0.421875,
+    "reward_std": 0.49385878443717957,
+    "rollout_seconds": 155.2274968624115,
+    "step": 1,
+    "step_seconds": 155.77948236465454,
+    "steps": 1,
+    "tensorized_members_per_gpu": 8,
+    "tensorized_prompt_microbatch_size": 4,
+    "update_norm": 4.8459181439975065,
+    "update_seconds": 0.5553724765777588
+  },
+  "es_4b": {
+    "steps": [
+      {
+        "step": 1,
+        "step_seconds": 87.25637650093995,
+        "peak_gpu_memory_bytes": 23356542464
+      },
+      {
+        "step": 2,
+        "step_seconds": 79.34844191500451,
+        "peak_gpu_memory_bytes": 23356542464
+      }
+    ],
+    "phases": [
+      {
+        "step": 1,
+        "prompts": 4,
+        "population": 8,
+        "teacher_seconds": 0.700279793003574,
+        "scoring_seconds": 7.226949159055948,
+        "update_seconds": 16.886307931970805
+      },
+      {
+        "step": 2,
+        "prompts": 4,
+        "population": 8,
+        "teacher_seconds": 0.5465078910347074,
+        "scoring_seconds": 6.168566478067078,
+        "update_seconds": 7.512400655075908
+      }
+    ],
+    "gpus": 1,
+    "prompts": 4,
+    "population": 8
+  },
+  "eggroll_4b_partial": {
+    "status": "OOM before completion; not a successful step",
+    "completed_rollouts": 96,
+    "seconds_for_completed_rollouts": 223,
+    "gpus": 1,
+    "prompts_planned": 4,
+    "population_planned": 128,
+    "wave_members": 8
+  },
+  "historical_evaluation": {
+    "1.7b": {
+      "wall_seconds": 20574,
+      "gpus": 2,
+      "layout": "two independent TP=1 shards",
+      "date": "2026-10-26/27",
+      "source": "opsd-es-pop1024/pipeline.log EVAL_START to EVAL_OK",
+      "datasets": [
+        "aime24",
+        "aime25",
+        "hmmt25"
+      ],
+      "val_n": 12,
+      "max_new_tokens": 38912
+    },
+    "4b": {
+      "wall_seconds": 29489,
+      "generation_seconds": 29364,
+      "gpus": 2,
+      "layout": "TP=2",
+      "date": "2026-10-27",
+      "source": "opsd-es-pop1024/pipeline.log EVAL_START to EVAL_OK",
+      "datasets": [
+        "aime24",
+        "aime25",
+        "hmmt25"
+      ],
+      "val_n": 12,
+      "max_new_tokens": 38912
+    }
+  },
+  "historical_gradient_1_7b": {
+    "train_runtime_seconds": 8465.5391,
+    "gpus": 2,
+    "steps": 100,
+    "date": "2026-10-12",
+    "status": "different generation backend/config; context only, NOT timing for the new gradient protocol"
+  }
+}

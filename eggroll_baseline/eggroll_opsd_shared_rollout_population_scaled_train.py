@@ -526,7 +526,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=0.2)
     parser.add_argument("--noise-rank", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-completion-length", type=int, default=2048)
+    parser.add_argument("--attn-implementation", default="flash_attention_2", choices=["flash_attention_2", "sdpa"])
+    parser.add_argument("--max-completion-length", type=int, default=1024)
     parser.add_argument("--max-prompt-length", type=int, default=18976)
     parser.add_argument("--temperature", type=float, default=1.1)
     parser.add_argument("--top-p", type=float, default=0.95)
@@ -657,7 +658,7 @@ def main() -> None:
 
     model_kwargs = dict(
         torch_dtype=torch.bfloat16,
-        attn_implementation="flash_attention_2",
+        attn_implementation=args.attn_implementation,
         trust_remote_code=True,
         low_cpu_mem_usage=True,
     )
@@ -671,6 +672,11 @@ def main() -> None:
     masters = [wrapper.base.weight.detach().float().clone() for _, wrapper in selected]
 
     dataset = load_dataset("siyanzhao/Openthoughts_math_30k_opsd", split="train")
+    if dist.get_rank() == 0:
+        (output_dir / "dataset.json").write_text(json.dumps({
+            "id": "siyanzhao/Openthoughts_math_30k_opsd", "split": "train",
+            "rows": len(dataset), "fingerprint": dataset._fingerprint,
+        }, indent=2) + "\n")
     order = list(range(len(dataset)))
     random.Random(args.seed).shuffle(order)
     if args.smoke:
@@ -814,6 +820,9 @@ def main() -> None:
                 )
                 del completions, input_ids, attention_mask, wave_sequences
 
+        torch.cuda.synchronize()
+        rollout_seconds = time.time() - step_start
+        update_start = time.time()
         member_rollouts += population_members
         local_values = torch.stack(
             (local_rewards, local_formatted, local_lengths), dim=-1
@@ -879,6 +888,9 @@ def main() -> None:
             "relative_update_norm": update_norm / max(center_norm, 1e-12),
             "center_sync_error": sync_error,
             "step_seconds": step_seconds,
+            "rollout_seconds": rollout_seconds,
+            "update_seconds": time.time() - update_start,
+            "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated(),
             "elapsed_seconds": time.time() - run_start,
         }
         if rank == 0:

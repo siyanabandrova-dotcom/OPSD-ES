@@ -2,7 +2,7 @@ import os
 import wandb
 
 from datasets import load_dataset
-from transformers import AutoTokenizer, GenerationConfig
+from transformers import AutoTokenizer, GenerationConfig, TrainerCallback
 
 from trl import (
     LogCompletionsCallback,
@@ -17,6 +17,31 @@ from trl.experimental.gold import GOLDConfig
 from opsd_trainer import OPSDTrainer
 from dataclasses import dataclass, field
 
+
+class StepTimingCallback(TrainerCallback):
+    """Record synchronized update timings without saving model weights."""
+    def on_step_begin(self, args, state, control, **kwargs):
+        import time
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self.started = time.perf_counter()
+
+    def on_step_end(self, args, state, control, **kwargs):
+        import time
+        import json
+        import torch
+        from pathlib import Path
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        if state.is_world_process_zero:
+            path = Path(args.output_dir)
+            path.mkdir(parents=True, exist_ok=True)
+            record = {"step": state.global_step, "step_seconds": time.perf_counter() - self.started,
+                      "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0}
+            with (path / "step-timings.jsonl").open("a") as f:
+                f.write(json.dumps(record) + "\n")
+
 # Enable logging in a Hugging Face Space
 os.environ.setdefault("TRACKIO_SPACE_ID", "trl-trackio")
 
@@ -24,6 +49,8 @@ os.environ.setdefault("TRACKIO_SPACE_ID", "trl-trackio")
 @dataclass
 class CustomScriptArguments(ScriptArguments):
     """Extended script arguments with Thinking Machines loss option."""
+
+    skip_final_save: bool = field(default=False, metadata={"help": "Benchmark only: do not save final weights."})
 
     use_tinker_loss: bool = field(
         default=False,
@@ -321,6 +348,9 @@ if __name__ == "__main__":
         model_kwargs["device_map"] = get_kbit_device_map()
         model_kwargs["quantization_config"] = quantization_config
 
+    # Each unquantized DDP process owns its replica; avoid TRL auto-sharding.
+    if quantization_config is None:
+        model_kwargs["device_map"] = None
     training_args.model_init_kwargs = model_kwargs
 
     # No separate teacher model needed - we use the same model with privileged info
@@ -383,6 +413,21 @@ if __name__ == "__main__":
         completions_callback = LogCompletionsCallback(trainer, generation_config, num_prompts=8)
         trainer.add_callback(completions_callback)
 
-    trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
-
-    trainer.save_model(training_args.output_dir)
+    trainer.add_callback(StepTimingCallback())
+    if trainer.is_world_process_zero():
+        import dataclasses
+        import json
+        from pathlib import Path
+        path = Path(training_args.output_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "resolved-arguments.json").write_text(json.dumps({
+            "dataset": {"id": "siyanzhao/Openthoughts_math_30k_opsd", "rows": len(train_dataset), "fingerprint": train_dataset._fingerprint},
+            "script": dataclasses.asdict(script_args),
+            "training": training_args.to_dict(),
+            "model": dataclasses.asdict(model_args),
+        }, indent=2, default=str) + "\n")
+    result = trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
+    trainer.log_metrics("train", result.metrics)
+    trainer.save_metrics("train", result.metrics)
+    if not script_args.skip_final_save:
+        trainer.save_model(training_args.output_dir)

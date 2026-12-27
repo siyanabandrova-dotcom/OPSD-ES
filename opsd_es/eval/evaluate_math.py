@@ -2,6 +2,7 @@ import torch
 import argparse
 import json
 import re
+import time
 from pathlib import Path
 from datasets import load_dataset
 from vllm import LLM, SamplingParams
@@ -145,9 +146,7 @@ def load_vllm_model(
             llm_config["max_loras"] = 1
             llm_config["max_cpu_loras"] = 1
         else:
-            print(f"Warning: No LoRA weights found at {lora_adapter_path}")
-            print("Continuing with base model only...")
-            lora_adapter_path = None
+            raise FileNotFoundError(f"No LoRA weights found at {lora_adapter_path}")
 
     llm = LLM(**llm_config)
 
@@ -183,6 +182,7 @@ def evaluate_math500(
     base_model_name: str = None,
     enable_thinking: bool = True,
     val_n: int = 1,
+    seed: int = 1234,
 ):
     """
     Evaluate model on MATH500 or other datasets using Qwen3 thinking mode with best practices.
@@ -283,6 +283,7 @@ def evaluate_math500(
         min_p=min_p,
         max_tokens=max_new_tokens,
         presence_penalty=presence_penalty,
+        seed=seed,
         n=val_n,  # Generate val_n solutions per prompt
     )
 
@@ -377,10 +378,14 @@ def evaluate_math500(
     print("=" * 70 + "\n")
 
     # Generate outputs
+    generation_started = time.perf_counter()
     if lora_request is not None:
         outputs = llm.generate(all_prompts, sampling_params, lora_request=lora_request, use_tqdm=True)
     else:
         outputs = llm.generate(all_prompts, sampling_params, use_tqdm=True)
+
+    generation_seconds = time.perf_counter() - generation_started
+    generated_tokens = sum(len(sample.token_ids) for output in outputs for sample in output.outputs)
 
     # Process results
     print("\nProcessing results...")
@@ -438,6 +443,7 @@ def evaluate_math500(
             "problem": problem,
             "ground_truth": gt_answer,
             "val_n": val_n,
+            "seed": seed,
             "generations": [
                 {"predicted_answer": pred, "full_generation": gen, "correct": corr, "formatted": fmt}
                 for pred, gen, corr, fmt in zip(
@@ -516,6 +522,8 @@ def evaluate_math500(
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         summary = {
+            "generation_seconds": generation_seconds,
+            "generated_tokens": generated_tokens,
             "base_model": base_model_name,
             "dataset": dataset_name,
             "enable_thinking": enable_thinking,
@@ -526,6 +534,7 @@ def evaluate_math500(
             "presence_penalty": presence_penalty,
             "max_new_tokens": max_new_tokens,
             "val_n": val_n,
+            "seed": seed,
             "num_problems": num_problems,
             "total_solutions": total,
             "pass_at_n": pass_at_n,
@@ -644,6 +653,7 @@ def main():
         "--val_n", type=int, default=6, help="Number of solutions to sample per problem (default: 6)"
     )
 
+    parser.add_argument("--seed", type=int, default=1234, help="Evaluation sampling seed")
     args = parser.parse_args()
 
     # Validate checkpoint directory exists if provided
@@ -722,28 +732,11 @@ def main():
         enable_thinking=args.enable_thinking,
     )
 
-    # Setup LoRA request if checkpoint is provided
+    # A missing adapter must never silently turn a trained evaluation into a base evaluation.
     lora_request = None
     if args.checkpoint_dir is not None:
-        try:
-            from vllm.lora.request import LoRARequest
-
-            # Verify LoRA weights exist
-            adapter_safetensors = Path(args.checkpoint_dir) / "adapter_model.safetensors"
-            adapter_bin = Path(args.checkpoint_dir) / "adapter_model.bin"
-
-            if adapter_safetensors.exists() or adapter_bin.exists():
-                lora_request = LoRARequest("checkpoint_lora", 1, args.checkpoint_dir)
-                print(f"✓ Successfully created LoRA request for: {args.checkpoint_dir}")
-            else:
-                print(f"Warning: No LoRA adapter weights found at {args.checkpoint_dir}")
-                print("Expected 'adapter_model.safetensors' or 'adapter_model.bin'")
-                print("Continuing with base model only...")
-        except ImportError:
-            print("Warning: Could not import LoRARequest. Running without LoRA.")
-        except Exception as e:
-            print(f"Warning: Could not create LoRA request: {e}")
-            print("Continuing without LoRA.")
+        from vllm.lora.request import LoRARequest
+        lora_request = LoRARequest("checkpoint_lora", 1, args.checkpoint_dir)
 
     # Run evaluation
     average_at_n_pct, results = evaluate_math500(
@@ -762,6 +755,7 @@ def main():
         base_model_name=args.base_model,
         enable_thinking=args.enable_thinking,
         val_n=args.val_n,
+        seed=args.seed,
     )
 
     print("\n" + "=" * 70)

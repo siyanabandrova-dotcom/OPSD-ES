@@ -153,7 +153,7 @@ def divergence_from_logits(
             log_target=True,
         )
         true_total += pointwise.float().sum()
-        clipped_total += pointwise.clamp(max=token_clip).float().sum()
+        clipped_total += (pointwise.clamp(max=token_clip) if token_clip > 0 else pointwise).float().sum()
         del student_log_probs, teacher_log_probs, pointwise
     denominator = max(token_count, 1)
     return (
@@ -194,7 +194,7 @@ def divergence_from_cpu_teacher_cache(
             log_target=True,
         )
         true_total += pointwise.float().sum()
-        clipped_total += pointwise.clamp(max=token_clip).float().sum()
+        clipped_total += (pointwise.clamp(max=token_clip) if token_clip > 0 else pointwise).float().sum()
         del student_log_probs, teacher_chunk, pointwise
     denominator = max(token_count, 1)
     return (
@@ -341,7 +341,7 @@ def tensorized_divergence_from_cpu_teacher_cache(
             log_target=True,
         )
         true_total += pointwise.float().sum(dim=(1, 2))
-        clipped_total += pointwise.clamp(max=token_clip).float().sum(dim=(1, 2))
+        clipped_total += (pointwise.clamp(max=token_clip) if token_clip > 0 else pointwise).float().sum(dim=(1, 2))
         del student_log_probs, teacher_chunk, pointwise
     denominator = max(token_count, 1)
     return clipped_total / denominator, true_total / denominator
@@ -525,7 +525,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--kl-temperature", type=float, default=1.1)
-    parser.add_argument("--token-clip", type=float, default=0.05)
+    parser.add_argument("--token-clip", type=float, default=0.05, help="0 disables clipping")
+    parser.add_argument("--generate-microbatch-size", type=int, default=4)
+    parser.add_argument("--attn-implementation", default="flash_attention_2", choices=["flash_attention_2", "sdpa"])
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--skip-save", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=0)
@@ -536,6 +538,8 @@ def main() -> None:
     args = parse_args()
     local_rank = int(__import__("os").environ.get("LOCAL_RANK", "0"))
     world_size = int(__import__("os").environ.get("WORLD_SIZE", "1"))
+    if args.token_clip < 0 or args.generate_microbatch_size < 1:
+        raise ValueError("token-clip must be nonnegative and generate-microbatch-size positive")
     if args.pairs % world_size:
         raise ValueError(
             "Antithetic pairs must divide evenly over GPUs; "
@@ -566,9 +570,10 @@ def main() -> None:
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
     dist.init_process_group(backend="nccl", device_id=device)
+    rank = dist.get_rank()
 
     output_dir = Path(args.output_dir)
-    if local_rank == 0:
+    if rank == 0:
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / "config.json").write_text(
             json.dumps(
@@ -605,7 +610,7 @@ def main() -> None:
 
     model_kwargs = dict(
         torch_dtype=torch.bfloat16,
-        attn_implementation="flash_attention_2",
+        attn_implementation=args.attn_implementation,
         trust_remote_code=True,
         low_cpu_mem_usage=True,
     )
@@ -624,6 +629,11 @@ def main() -> None:
     masters = [wrapper.base.weight.detach().float().clone() for _, wrapper in selected]
 
     dataset = load_dataset("siyanzhao/Openthoughts_math_30k_opsd", split="train")
+    if dist.get_rank() == 0:
+        (output_dir / "dataset.json").write_text(json.dumps({
+            "id": "siyanzhao/Openthoughts_math_30k_opsd", "split": "train",
+            "rows": len(dataset), "fingerprint": dataset._fingerprint,
+        }, indent=2) + "\n")
     order = list(range(len(dataset)))
     random.Random(args.seed).shuffle(order)
     if args.smoke:
@@ -660,22 +670,22 @@ def main() -> None:
             for feature in features
         ]
 
-        local_start = local_rank * local_prompt_count
+        local_start = rank * local_prompt_count
         local_stop = local_start + local_prompt_count
         local_features = features[local_start:local_stop]
         # No perturbation is active here: trajectories come from the latest center.
-        local_completions = generate_student_batch(
-            policy,
-            tokenizer,
-            [student_prompt(tokenizer, feature["problem"]) for feature in local_features],
-            max_prompt_length=args.max_prompt_length,
-            max_completion_length=args.max_completion_length,
-            temperature=args.temperature,
-            top_p=args.top_p,
-            top_k=args.top_k,
-            sample_seed=args.seed + step * world_size + local_rank,
-            device=device,
-        )
+        local_completions = []
+        for begin in range(0, len(local_features), args.generate_microbatch_size):
+            batch_features = local_features[begin : begin + args.generate_microbatch_size]
+            local_completions.extend(generate_student_batch(
+                policy, tokenizer,
+                [student_prompt(tokenizer, feature["problem"]) for feature in batch_features],
+                max_prompt_length=args.max_prompt_length,
+                max_completion_length=args.max_completion_length,
+                temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+                sample_seed=args.seed + step * args.prompt_groups + local_start + begin,
+                device=device,
+            ))
         completions, completion_lengths = gather_center_completions(
             local_completions,
             max_completion_length=args.max_completion_length,
@@ -685,6 +695,9 @@ def main() -> None:
         if len(completions) != args.prompt_groups:
             raise RuntimeError("Shared completion gather produced the wrong count")
         center_rollouts += args.prompt_groups
+        torch.cuda.synchronize()
+        rollout_seconds = time.time() - step_start
+        teacher_start = time.time()
 
         # Every worker owns one antithetic pair. Cache the fixed privileged
         # teacher targets once locally, then reuse them for both signs.
@@ -721,9 +734,12 @@ def main() -> None:
                 f"Teacher caches differ across workers: {teacher_cache_sync_error}"
             )
 
+        torch.cuda.synchronize()
+        teacher_seconds = time.time() - teacher_start
+        scoring_start = time.time()
         pairs_per_gpu = args.pairs // world_size
         local_pair_ids = [
-            local_rank * pairs_per_gpu + offset
+            rank * pairs_per_gpu + offset
             for offset in range(pairs_per_gpu)
         ]
         local_member_count = 2 * pairs_per_gpu
@@ -766,6 +782,9 @@ def main() -> None:
             )
         likelihood_evaluations += 2 * args.pairs * args.prompt_groups
 
+        torch.cuda.synchronize()
+        scoring_seconds = time.time() - scoring_start
+        update_start = time.time()
         local_values = torch.stack(
             (-perturbed_clipped, perturbed_clipped, perturbed_true), dim=-1
         ).to(device)
@@ -837,9 +856,14 @@ def main() -> None:
             "relative_update_norm": update_norm / max(center_norm, 1e-12),
             "center_sync_error": sync_error,
             "step_seconds": step_seconds,
+            "rollout_seconds": rollout_seconds,
+            "teacher_seconds": teacher_seconds,
+            "scoring_seconds": scoring_seconds,
+            "update_seconds": time.time() - update_start,
+            "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated(),
             "elapsed_seconds": time.time() - run_start,
         }
-        if local_rank == 0:
+        if rank == 0:
             append_jsonl(metrics_path, last_metrics)
             print(
                 "SHARED_EGGROLL_METRICS "
@@ -853,7 +877,7 @@ def main() -> None:
             and (step + 1) % args.checkpoint_every == 0
             and (step + 1) < args.steps
         ):
-            if local_rank == 0:
+            if rank == 0:
                 unwrap_target_linears(policy, selected)
                 try:
                     ckpt_dir = output_dir / f"checkpoint-{step + 1}"
@@ -899,7 +923,7 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     dist.barrier()
-    if local_rank == 0:
+    if rank == 0:
         if not args.skip_save:
             unwrap_target_linears(policy, selected)
             final_dir = output_dir / "final-model"
