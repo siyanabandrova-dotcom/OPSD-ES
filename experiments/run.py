@@ -212,7 +212,12 @@ def main(argv=None):
                 pending.replace(config)
                 with (run / "packages.txt").open("w") as packages:
                     subprocess.run([sys.executable, "-m", "pip", "freeze"], stdout=packages, check=True)
-                rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+                if (ROOT / ".git").exists():
+                    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+                else:
+                    # Source archives may be unpacked inside an unrelated checkout.
+                    revision = ROOT / "REVISION"
+                    rev = revision.read_text().strip() if revision.exists() else "source-sha256:" + stable["source_sha256"]
                 (run / "revision.txt").write_text(rev + "\n")
         if not a.dry_run and done.exists():
             print(f"Training already complete: {run}")
