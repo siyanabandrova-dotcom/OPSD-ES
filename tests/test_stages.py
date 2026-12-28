@@ -42,8 +42,11 @@ class StageTests(unittest.TestCase):
                                            cwd=project, env=env, text=True)
         for stage, counts in [("probe", (2, 0)), ("main", (10, 102)), ("ablations", (8, 96))]:
             self.assertEqual(self.counts(commands(stage)), counts)
-        self.assertEqual(commands(), commands("main"))
-        output = commands("all")
+        output = commands()
+        self.assertEqual(output, commands("all"))
+        first, follow_up = output.split("[dry-run] Check 102")
+        self.assertEqual(self.counts(first), (10, 102))
+        self.assertEqual(self.counts(follow_up), (8, 96))
         self.assertEqual(self.counts(output), (18, 198))
         for pair in ("0,1", "2,3", "4,5", "6,7"):
             self.assertIn(f"CUDA_VISIBLE_DEVICES={pair}", output)

@@ -93,7 +93,7 @@ or release a rented machine. Terminate idle rentals at the end of each stage.
 ```bash
 export RUN_ROOT=/storage/opsd-a100-40gb-standard
 bash run_all.sh --dry-run
-python experiments/cost.py --single-node --stage main
+python experiments/cost.py --single-node --stage all
 ```
 
 Choose **one** command for the intended scope.
@@ -101,8 +101,8 @@ Choose **one** command for the intended scope.
 | Command | Work scheduled |
 |---|---|
 | `bash run_all.sh probe` | One full-size 4B EggRoll update and one clipped 4B OPSD-ES update, then stop |
-| `bash run_all.sh` or `bash run_all.sh main` | Run those checks and stop after Table 1 |
-| `bash run_all.sh all` | Run the checks, Table 1, gradient OPSD and no-clip in order. May exceed $2,000 |
+| `bash run_all.sh` or `bash run_all.sh all` | Run the checks, Table 1, gradient OPSD and no-clip in order. May exceed $2,000 |
+| `bash run_all.sh main` | Run the checks and stop after Table 1 |
 | `bash run_all.sh ablations` | After a completed main stage, revalidate Table 1 and run the follow-ups |
 
 Both checks use seed 42, population 1024 and 32 prompts. They write separate
@@ -122,7 +122,7 @@ Each checkpoint evaluation still uses two GPUs. Four independent processes
 can run concurrently on disjoint pairs, with three processes for Base.
 The launcher waits for all evaluations before starting the next training.
 The caller's visible GPU ordering is preserved. To run evaluations serially
-use `EVAL_WORKERS=1 bash run_all.sh main`. This may leave six billed GPUs idle.
+use `EVAL_WORKERS=1 bash run_all.sh`. This may leave six billed GPUs idle.
 
 The [budget scenarios](BENCHMARKS.md#single-node-estimates) assume balanced
 evaluation times and include the two checks. The launcher writes `table1.md`

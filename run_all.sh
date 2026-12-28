@@ -7,7 +7,7 @@ if [[ -x .venv/bin/python ]]; then
     python_bin=.venv/bin/python
 fi
 root="${RUN_ROOT:-$PWD/runs/a100-40gb-standard}"
-stage=main
+stage=all
 dry=()
 if [[ $# -gt 0 && $1 != --dry-run ]]; then
     stage=$1

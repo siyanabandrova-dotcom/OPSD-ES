@@ -124,7 +124,7 @@ and [Ada architecture whitepaper, specifications](https://images.nvidia.com/aem-
 
 ## Single-node estimates
 
-The default `bash run_all.sh` stops after Table 1. Set a provider spending
+The default `bash run_all.sh` runs both stages automatically. Set a provider spending
 limit before starting and release the rental when finished. The script does
 not enforce billing limits. Use these commands for the eight-GPU wrapper.
 
