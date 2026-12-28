@@ -40,13 +40,22 @@ class StageTests(unittest.TestCase):
         def commands(*args):
             return subprocess.check_output(["bash", "run_all.sh", *args, "--dry-run"],
                                            cwd=project, env=env, text=True)
-        for stage, counts in [("probe", (2, 0)), ("main", (10, 102)), ("ablations", (8, 96))]:
+        for stage, counts in [("probe", (2, 0)), ("main", (10, 102)), ("ablations", (8, 96)),
+                              ("gradient", (4, 48)), ("clipping", (4, 48))]:
             self.assertEqual(self.counts(commands(stage)), counts)
         output = commands()
         self.assertEqual(output, commands("all"))
         first, follow_up = output.split("[dry-run] Check 102")
         self.assertEqual(self.counts(first), (10, 102))
         self.assertEqual(self.counts(follow_up), (8, 96))
+        second, third = follow_up.split("[dry-run] Check 48 gradient")
+        self.assertIn("table1.md", second)
+        self.assertEqual(self.counts(second), (4, 48))
+        self.assertNotIn("/es-no-clip/", second)
+        self.assertIn("table2.md", third)
+        self.assertEqual(self.counts(third), (4, 48))
+        self.assertNotIn("/gradient/", third)
+        self.assertTrue(third.rstrip().endswith("table3.md"))
         self.assertEqual(self.counts(output), (18, 198))
         for pair in ("0,1", "2,3", "4,5", "6,7"):
             self.assertIn(f"CUDA_VISIBLE_DEVICES={pair}", output)
@@ -125,10 +134,12 @@ class StageTests(unittest.TestCase):
         self.assertEqual(self.counts(self.simulate("--stage", "main")), (8, 102))
         self.assertEqual(self.counts(self.simulate("--phase", "train")), (8, 0))
         self.assertEqual(self.counts(self.simulate("--phase", "eval")), (0, 102))
-        for phase, counts in [("train", (8, 0)), ("eval", (0, 96))]:
-            output = self.simulate("--stage", "ablations", "--phase", phase)
-            self.assertTrue(output.startswith("[dry-run] Check 102"))
-            self.assertEqual(self.counts(output), counts)
+        for stage in ("gradient", "clipping"):
+            for phase, counts in [("train", (4, 0)), ("eval", (0, 48))]:
+                output = self.simulate("--stage", stage, "--phase", phase)
+                self.assertTrue(output.startswith("[dry-run] Check 102"))
+                self.assertEqual("table2.md" in output, stage == "clipping" or phase == "eval")
+                self.assertEqual(self.counts(output), counts)
         self.assertEqual(list(self.root.iterdir()), [])
 
     def fake_run(self, argv):
@@ -136,7 +147,9 @@ class StageTests(unittest.TestCase):
         self.calls.append((a.size, a.method, a.seed))
         if a.method in ("gradient", "es-no-clip"):
             self.assertTrue(self.report.is_file())
-            return
+        if a.method == "es-no-clip":
+            self.assertTrue((self.root / "table2.md").is_file())
+            self.assertEqual(len(list(self.root.glob("*/gradient/*/*-summary.json"))), 48)
         _, path = run_suite.run.paths(a)
         path.mkdir(parents=True)
         for step in ([None] if a.method == "base" else a.eval_steps):
@@ -156,7 +169,18 @@ class StageTests(unittest.TestCase):
         self.assertEqual([m for _, m, _ in self.calls],
                          ["base", "eggroll", "eggroll", "es", "es"] * 2
                          + ["gradient"] * 4 + ["es-no-clip"] * 4)
-        self.assertEqual(len(list(self.root.rglob("*-summary.json"))), 102)
+        self.assertEqual(len(list(self.root.rglob("*-summary.json"))), 198)
+        second = (self.root / "table2.md").read_text()
+        third = (self.root / "table3.md").read_text()
+        self.assertIn("| OPSD-ES |", second)
+        self.assertIn("| Gradient OPSD |", second)
+        self.assertNotIn("no clip", second)
+        self.assertIn("| OPSD-ES clip |", third)
+        self.assertIn("| OPSD-ES no clip |", third)
+        self.assertNotIn("Gradient OPSD", third)
+        for comparison in (second, third):
+            self.assertNotIn("EGGROLL", comparison)
+            self.assertEqual(comparison.split("## All checkpoints")[1].count("| Qwen3-"), 32)
         text = self.report.read_text()
         self.assertIn("55.00 ± 7.07", text)
         self.assertIn("65.00 ± 7.07", text)
@@ -172,11 +196,30 @@ class StageTests(unittest.TestCase):
                 run_suite.main([*self.args, "--stage", "ablations", "--eval-seed", "2345"])
             (self.root / "4b/es/seed-43/hmmt25-avg12-checkpoint-75-summary.json").unlink()
             with self.assertRaisesRegex(SystemExit, "hmmt25-avg12-checkpoint-75"):
-                run_suite.main([*self.args, "--stage", "ablations", "--phase", "train"])
+                run_suite.main([*self.args, "--stage", "gradient", "--phase", "train"])
             launch.assert_not_called()
             with self.assertRaisesRegex(SystemExit, "Follow-up runs blocked"):
                 run_suite.main(self.args)
             self.assertEqual(launch.call_count, 10)
+
+    def test_incomplete_gradient_blocks_clipping_even_with_old_table(self):
+        self.calls = []
+        with patch.object(run_suite.run, "main", side_effect=self.fake_run):
+            run_suite.main([*self.args, "--stage", "main"])
+            run_suite.main([*self.args, "--stage", "gradient"])
+        self.assertTrue((self.root / "table2.md").exists())
+        self.assertFalse((self.root / "table3.md").exists())
+        missing = self.root / "4b/gradient/seed-43/hmmt25-avg12-checkpoint-75-summary.json"
+        missing.unlink()
+        with patch.object(run_suite.run, "main") as launch:
+            with self.assertRaisesRegex(SystemExit, "Table 2.*hmmt25-avg12-checkpoint-75"):
+                run_suite.main([*self.args, "--stage", "clipping", "--phase", "train"])
+            launch.assert_not_called()
+            with self.assertRaisesRegex(SystemExit, "Table 2"):
+                run_suite.main([*self.args, "--stage", "ablations"])
+            self.assertEqual(launch.call_count, 4)
+            for call in launch.call_args_list:
+                self.assertIn("gradient", call.args[0])
 
     def test_stage_costs_add_up(self):
         data = json.loads(cost.DATA.read_text())
@@ -191,4 +234,12 @@ class StageTests(unittest.TestCase):
             self.assertGreater(main["evaluation_gpu_hours"], first["evaluation_gpu_hours"])
             self.assertGreater(main["probe_gpu_hours"], 0)
             self.assertEqual(follow["probe_gpu_hours"], 0)
+            gradient, clipping = [cost.estimate(data, scenario, stage=s, single_node=True)
+                                  for s in ("gradient", "clipping")]
+            for result in (gradient, clipping):
+                self.assertEqual(result["training_runs"], 4)
+                self.assertEqual(result["dataset_evaluations"], 48)
+                self.assertEqual(result["probe_gpu_hours"], 0)
+            self.assertAlmostEqual(gradient["total_gpu_hours"] + clipping["total_gpu_hours"],
+                                   follow["total_gpu_hours"])
             self.assertAlmostEqual(main["total_gpu_hours"] + follow["total_gpu_hours"], total["total_gpu_hours"])

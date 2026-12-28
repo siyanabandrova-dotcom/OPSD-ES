@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check all 102 main evaluations and write Table 1 before follow-up runs."""
+"""Validate the evaluations for a comparison and atomically publish its table."""
 import argparse
 from pathlib import Path
 from statistics import mean, stdev
@@ -11,19 +11,28 @@ SIZES = ("1.7b", "4b")
 SEEDS = (42, 43)
 STEPS = (25, 50, 75, 100)
 MAIN = ("eggroll", "es")
-LABELS = {"eggroll": "EGGROLL", "es": "OPSD-ES"}
+TABLES = {
+    1: ("Main comparison", MAIN),
+    2: ("OPSD-ES vs. Gradient OPSD", ("es", "gradient")),
+    3: ("OPSD-ES with and without clipping", ("es", "es-no-clip")),
+}
+LABELS = {"eggroll": "EGGROLL", "es": "OPSD-ES", "gradient": "Gradient OPSD",
+          "es-no-clip": "OPSD-ES no clip"}
 
 
-def write_table(root, eval_seed=1234):
-    """Read every main result on each invocation, even if an old table exists."""
+def write_table(root, eval_seed=1234, number=1):
+    """Recheck all inputs, including the clipped results shared across tables."""
+    title, methods = TABLES[number]
     fixed, best, details = [], [], []
     for size in SIZES:
         model = f"Qwen3-{size.upper()} Instruct"
-        base = [base_score(root / size / "base" / "base", d, eval_seed) for d in DATASETS]
-        base_row = [model, "Base", *(f"{v:.2f}" for v in [*base, mean(base)])]
-        fixed.append(base_row)
-        best.append(base_row)
-        for method in MAIN:
+        if number == 1:
+            base = [base_score(root / size / "base" / "base", d, eval_seed) for d in DATASETS]
+            base_row = [model, "Base", *(f"{v:.2f}" for v in [*base, mean(base)])]
+            fixed.append(base_row)
+            best.append(base_row)
+        for method in methods:
+            label = "OPSD-ES clip" if number == 3 and method == "es" else LABELS[method]
             paired = []
             for seed in SEEDS:
                 folder = root / size / method / f"seed-{seed}"
@@ -32,7 +41,7 @@ def write_table(root, eval_seed=1234):
                     cells = [validated_score(folder / f"{d}-avg12-checkpoint-{step}-summary.json",
                                              d, eval_seed) for d in DATASETS]
                     rows.append(cells)
-                    details.append([model, LABELS[method], str(seed), str(step),
+                    details.append([model, label, str(seed), str(step),
                                     *(f"{v:.2f}" for v in [*cells, mean(cells)])])
                 paired.append(rows)
             # Original per-dataset selection is applied independently within
@@ -41,16 +50,18 @@ def write_table(root, eval_seed=1234):
                 per_seed = [[select(column) for column in zip(*rows)] for rows in paired]
                 stats = [f"{mean(col):.2f} ± {stdev(col):.2f}"
                          for col in zip(*([*row, mean(row)] for row in per_seed))]
-                table.append([model, LABELS[method], *stats])
+                table.append([model, label, *stats])
 
     def markdown(rows, extra=()):
         headers = ["Model", "Method", *extra, "AIME24", "AIME25", "HMMT25", "Avg"]
         data = [headers, ["---", "---"] + ["---:"] * (len(headers) - 2), *rows]
         return "\n".join("| " + " | ".join(row) + " |" for row in data)
 
-    text = f"""# Table 1. Avg@12 (%) on competition mathematics benchmarks
+    note = ("Each base model was evaluated once." if number == 1 else
+            "Clipped OPSD-ES results are reused from Table 1.")
+    text = f"""# Table {number}. {title} — Avg@12 (%)
 
-Training seeds 42 and 43, mean ± sample SD. Each base model was evaluated once.
+Training seeds 42 and 43, mean ± sample SD. {note}
 Evaluation seed {eval_seed}. Avg is the mean across the three benchmarks.
 
 ## Fixed checkpoint at step 100
@@ -68,16 +79,17 @@ For each seed and each dataset, select the highest score among steps 25, 50,
 
 {markdown(details, ("Seed", "Step"))}
 """
-    output = root / "table1.md"
+    output = root / f"table{number}.md"
     with NamedTemporaryFile(mode="w", dir=root, encoding="utf-8", delete=False) as pending:
         pending.write(text)
     Path(pending.name).replace(output)
-    print(f"Table 1 complete (102 evaluations) — {output}", flush=True)
+    print(f"Table {number} complete — {output}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_root", type=Path)
     parser.add_argument("--eval-seed", type=int, default=1234)
+    parser.add_argument("--table", type=int, choices=TABLES, default=1)
     args = parser.parse_args()
-    write_table(args.run_root, args.eval_seed)
+    write_table(args.run_root, args.eval_seed, args.table)

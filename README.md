@@ -7,9 +7,11 @@ Both evaluate with the same protocol: thinking on, temperature 1.0, top-p 0.95, 
 
 For **eight A100 40 GB GPUs**, follow the [single-node instructions](experiments/README.md#single-node-a100-40-gb).
 After environment setup, `bash run_all.sh` checks the two 4B training methods,
-evaluates on up to four pairs of GPUs and validates Table 1 before automatically
-continuing with gradient OPSD and no-clip. Use `bash run_all.sh main` for Table 1
-only. The full run may exceed $2,000. Set a spending limit with the rental provider.
+then writes three reports in order. It completes the main comparison
+(`table1.md`), trains and evaluates gradient OPSD (`table2.md`), then trains
+and evaluates OPSD-ES without clipping (`table3.md`). Each report must pass
+validation before the next stage starts. The full run may exceed $2,000.
+Set a spending limit with the rental provider.
 
 Run `python experiments/run_suite.py --stage main` for Table 1. This covers
 both sizes, both seeds and all four checkpoints. The suite validates 102

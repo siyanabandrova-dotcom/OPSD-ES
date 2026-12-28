@@ -124,19 +124,25 @@ and [Ada architecture whitepaper, specifications](https://images.nvidia.com/aem-
 
 ## Single-node estimates
 
-The default `bash run_all.sh` runs both stages automatically. Set a provider spending
+The default `bash run_all.sh` runs all three stages automatically. Set a provider spending
 limit before starting and release the rental when finished. The script does
 not enforce billing limits. Use these commands for the eight-GPU wrapper.
 
 ```bash
 python experiments/cost.py --single-node --stage main
+python experiments/cost.py --single-node --stage gradient
+python experiments/cost.py --single-node --stage clipping
 python experiments/cost.py --single-node --stage all
 ```
 
 | Middle scenario with 20% reserve | GPU-hours | $1.10/h | $2.20/h |
 |---|---:|---:|---:|
 | Through Table 1 | 1,120 | $1,232 | $2,464 |
-| Including all follow-ups | 2,085 | $2,294 | $4,588 |
+| Through Table 2 including gradient OPSD | 1,395 | $1,534 | $3,069 |
+| Through Table 3 including no-clip | 2,085 | $2,294 | $4,588 |
+
+The table gives cumulative totals. The calculator reports only the selected
+stage. Both comparisons reuse the clipped OPSD-ES results from Table 1.
 
 This model adds one training step for each 4B main method. It assigns twelve
 checkpoint evaluations per training run to four pairs of GPUs. Each pair gets
@@ -173,7 +179,8 @@ and separate allocations for training and evaluation.
 | Stage | Runs | Dataset evaluations | GPU-hours | $1.10/h | $2.20/h |
 |---|---:|---:|---:|---:|---:|
 | Table 1 including Base | 8 | 102 | 1,107 | $1,217 | $2,435 |
-| Gradient OPSD and no-clip | 8 | 96 | 965 | $1,062 | $2,123 |
+| Table 2 gradient OPSD | 4 | 48 | 275 | $302 | $604 |
+| Table 3 no-clip | 4 | 48 | 690 | $760 | $1,519 |
 | Total | 16 | 198 | 2,072 | $2,279 | $4,558 |
 
 The one-checkpoint calculator option is for comparison only. The suite requires
@@ -196,5 +203,5 @@ Time a representative evaluation sample with the original 38,912 token cap.
 A two-problem sample checks functionality but gives a weak timing estimate.
 Update the projection before launching the eight main runs.
 
-After Table 1, probe gradient OPSD including its LoRA checkpoint format
-and verify no-clip timing at each size before scheduling the remaining runs.
+After Table 1, probe gradient OPSD including its LoRA checkpoint format.
+After Table 2, verify no-clip timing at each size before scheduling the remaining runs.

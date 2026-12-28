@@ -57,10 +57,12 @@ def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.2
         "4b/gradient": scenario["gradient4_gpu_hours_per_run"] * seeds,
     }
     if stage != "all":
-        methods = {"main": {"eggroll", "es"}, "ablations": {"gradient", "es-no-clip"}}[stage]
+        methods = {"main": {"eggroll", "es"}, "ablations": {"gradient", "es-no-clip"},
+                   "gradient": {"gradient"}, "clipping": {"es-no-clip"}}[stage]
         training = {key: v for key, v in training.items() if key.split("/")[1] in methods}
     # Both base evaluations belong to the main stage and are reused later.
-    models_evaluated_per_size = len(training) // 2 * seeds * checkpoints + int(stage != "ablations")
+    includes_main = stage in ("all", "main")
+    models_evaluated_per_size = len(training) // 2 * seeds * checkpoints + int(includes_main)
     eval_4090 = sum(v["wall_seconds"] * v["gpus"] / 3600
                     for v in data["historical_evaluation"].values())
     evaluation = eval_4090 * models_evaluated_per_size / s
@@ -70,7 +72,7 @@ def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.2
             raise ValueError("run_all.sh uses eight GPUs, four checkpoints and two seeds")
         # 12 jobs per run split evenly among four pairs. Each pair gets all three
         # datasets. Base has only three jobs, so charge through the slowest one.
-        if stage != "ablations":
+        if includes_main:
             probes = (es4_seconds + egg4_seconds) * g / 3600
             longest = sum(v["longest_dataset_seconds"] for v in data["historical_evaluation"].values())
             evaluation += (g * longest / 3600 - eval_4090) / s
@@ -84,7 +86,7 @@ def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.2
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--stage", choices=["main", "ablations", "all"], default="all")
+    p.add_argument("--stage", choices=["main", "gradient", "clipping", "ablations", "all"], default="all")
     p.add_argument("--single-node", action="store_true", help="Model run_all.sh with four simultaneous TP=2 jobs")
     p.add_argument("--checkpoints", type=int, choices=[1, 4], default=4)
     p.add_argument("--seeds", type=int, default=2)

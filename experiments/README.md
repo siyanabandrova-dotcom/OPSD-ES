@@ -103,7 +103,9 @@ Choose **one** command for the intended scope.
 | `bash run_all.sh probe` | One full-size 4B EggRoll update and one clipped 4B OPSD-ES update, then stop |
 | `bash run_all.sh` or `bash run_all.sh all` | Run the checks, Table 1, gradient OPSD and no-clip in order. May exceed $2,000 |
 | `bash run_all.sh main` | Run the checks and stop after Table 1 |
-| `bash run_all.sh ablations` | After a completed main stage, revalidate Table 1 and run the follow-ups |
+| `bash run_all.sh gradient` | After Table 1, run gradient OPSD and write Table 2 |
+| `bash run_all.sh clipping` | After Table 2, run no-clip and write Table 3 and the final reports |
+| `bash run_all.sh ablations` | After Table 1, run the gradient and clipping stages in order |
 
 Both checks use seed 42, population 1024 and 32 prompts. They write separate
 logs under `$RUN_ROOT/probe`, skip saving weights and never count as results.
@@ -125,8 +127,9 @@ The caller's visible GPU ordering is preserved. To run evaluations serially
 use `EVAL_WORKERS=1 bash run_all.sh`. This may leave six billed GPUs idle.
 
 The [budget scenarios](BENCHMARKS.md#single-node-estimates) assume balanced
-evaluation times and include the two checks. The launcher writes `table1.md`
-before follow-ups and `summary.md` and `summary-best.md` after both stages.
+evaluation times and include the two checks. The launcher writes each table
+as soon as its results are complete. After Table 3 it writes `summary.md`
+and `summary-best.md` for all methods.
 
 ## Run Table 1 first
 
@@ -151,22 +154,30 @@ With training and evaluation combined, the order is as follows.
    It contains the step-100 table, the exploratory best-per-dataset table
    and all 32 checkpoint rows by seed. The exploratory table selects each
    dataset's best checkpoint within each seed before averaging the two seeds.
-4. Only then run gradient OPSD for both sizes and seeds, then OPSD-ES without
-   clipping for both sizes and seeds. These add eight runs and 96 evaluations.
-   The clipped results and Base scores are reused from the first stage.
+4. Train gradient OPSD on both sizes and seeds, evaluating all four checkpoints
+   after each run. Validate the 48 new results against the same protocol as
+   the 48 clipped OPSD-ES results from Table 1. Write `table2.md` comparing
+   OPSD-ES and gradient OPSD before any no-clip training starts.
+5. Train OPSD-ES without clipping on both sizes and seeds. Evaluate all four
+   checkpoints after each run. Validate those 48 results and write `table3.md`
+   comparing clipped and unclipped OPSD-ES. Reuse the clipped results again.
+   The full suite still has 16 training runs and 198 dataset evaluations.
 
-Even a separate `--stage ablations` command rechecks all main summaries before
-launching a job. A missing or invalid result blocks that stage, even if an old
-Markdown report exists. Regenerate the report alone with the following command.
+The suite rechecks prerequisite summaries even when a stage runs separately.
+An old Markdown report cannot override a missing or invalid evaluation.
+Each table includes step 100, best per dataset and all checkpoints by seed.
+Rebuild any report from saved results without launching GPU work.
 
 ```bash
 .venv/bin/python experiments/table1.py /storage/matched
+.venv/bin/python experiments/table1.py /storage/matched --table 2
+.venv/bin/python experiments/table1.py /storage/matched --table 3
 ```
 
 ## Separate allocations to reduce idle GPU charges
 
 Direct calls to `run_suite.py` default to one evaluation at a time.
-If renting GPUs separately, use the four commands below in order. Release each
+If renting GPUs separately, use the six commands below in order. Release each
 allocation before switching and keep the same storage and environment paths.
 Run each training command with eight visible GPUs and each evaluation command
 with two. Check the first report and the budget before renting more GPUs.
@@ -176,19 +187,23 @@ with two. Check the first report and the budget before renting more GPUs.
 .venv/bin/python experiments/run_suite.py --stage main --phase train --gpus 8 --run-root /storage/matched
 .venv/bin/python experiments/run_suite.py --stage main --phase eval --eval-gpus 2 --run-root /storage/matched
 
-# Stage 2. Run only after /storage/matched/table1.md is ready.
-.venv/bin/python experiments/run_suite.py --stage ablations --phase train --gpus 8 --run-root /storage/matched
-.venv/bin/python experiments/run_suite.py --stage ablations --phase eval --eval-gpus 2 --run-root /storage/matched
+# Stage 2. Complete Table 2 before training without clipping.
+.venv/bin/python experiments/run_suite.py --stage gradient --phase train --gpus 8 --run-root /storage/matched
+.venv/bin/python experiments/run_suite.py --stage gradient --phase eval --eval-gpus 2 --run-root /storage/matched
+
+# Stage 3. Complete the clipping comparison.
+.venv/bin/python experiments/run_suite.py --stage clipping --phase train --gpus 8 --run-root /storage/matched
+.venv/bin/python experiments/run_suite.py --stage clipping --phase eval --eval-gpus 2 --run-root /storage/matched
 ```
 
 Without a stage or method filter, `--phase train` or `--phase eval` covers only
-the main comparison. The combined default `--phase both` covers both stages.
+the main comparison. The combined default `--phase both` covers all three stages.
 
 Default evaluation is the original protocol: thinking on, Avg@12, temperature
 1.0, top-p 0.95, top-k disabled, 38,912 maximum new tokens, all three datasets.
 Evaluation seed 1234 is fixed across all methods and training seeds. Base models
 are evaluated once each, not retrained or duplicated for each training seed.
-If overriding `--eval-seed`, pass it to both stages, `table1.py` and `report.py`. The report
+If overriding `--eval-seed`, pass it to all stages, `table1.py` and `report.py`. The report
 checks each summary against the expected seed, dataset, generation parameters,
 sample counts and correctness percentage. Incomplete generations cannot
 produce a completion marker.
@@ -260,7 +275,7 @@ evaluations in result tables.
 .venv/bin/python experiments/report.py /path/to/experiment-storage/matched --best
 ```
 
-The full report requires both stages. It prints each seed, mean ± sample standard deviation, and the paired
+The full report requires all three stages. It prints each seed, mean ± sample standard deviation, and the paired
 clip-minus-no-clip difference. Two seeds give limited evidence about variance.
 Both reports fail with an explicit incomplete message when required results are
 missing. Partial evaluation probes are rejected. Compare accuracy alongside
@@ -273,4 +288,4 @@ Use `--stage main` with filters such as `--sizes 1.7b` or `--eval-steps 100`
 for a subset. Run the full main evaluation command to fill the missing results
 after all eight trainings. Final-only evaluations cannot unlock the second stage.
 Use `experiments/run.py` only for individual jobs or pilots. It operates
-independently of the suite's Table 1 check.
+independently of the suite's table checks.
