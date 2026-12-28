@@ -68,6 +68,8 @@ plus six base-model evaluations. Only step 100 gives 48 + six evaluations.
 Run the calculator without a GPU:
 
 ```bash
+python experiments/cost.py --stage main
+python experiments/cost.py --stage ablations
 python experiments/cost.py
 python experiments/cost.py --checkpoints 1
 python experiments/cost.py --json
@@ -135,16 +137,23 @@ between training and evaluation; if an eight-GPU instance stays rented while
 only two GPUs evaluate, those idle GPUs still cost money.
 
 A $2,000 cap buys 1,818 GPU-hours at $1.10, or 909 GPU-hours at $2.20.
-The full suite is not safely established within that cap. At the lower rate,
-evaluating only the predetermined final checkpoint is a more plausible plan,
-while retaining both models, both seeds and the clipping ablation. It changes
-the checkpoint-selection protocol, so compare newly rerun methods consistently
-and do not present its result as the old best-checkpoint table.
+The full suite could exceed that cap. Use the first stage as a budget
+checkpoint. These middle projections assume four checkpoints, a 20% reserve
+and separate allocations for training and evaluation.
+
+| Stage | Runs | Dataset evaluations | GPU-hours | $1.10/h | $2.20/h |
+|---|---:|---:|---:|---:|---:|
+| Table 1 including Base | 8 | 102 | 1,107 | $1,217 | $2,435 |
+| Gradient OPSD and no-clip | 8 | 96 | 965 | $1,062 | $2,123 |
+| Total | 16 | 198 | 2,072 | $2,279 | $4,558 |
+
+The one-checkpoint calculator option is for comparison only. The suite requires
+all four main checkpoints before starting follow-up experiments.
 
 ## A100 pilot before the full suite
 
 Use the intended rented topology. Run three production-size training steps for
-each size/method, including N=1024 and all 32 prompts; retain the first step but
+EggRoll and clipped OPSD-ES at both sizes with N=1024 and 32 prompts. Keep the first step but
 use subsequent timings to assess warmup. Also probe long examples for memory.
 For example, on eight A100s:
 
@@ -153,10 +162,10 @@ python experiments/run.py --size 4b --method es --gpus 8 --steps 3 \
   --phase train --skip-save --run-root /storage/pilot-es4
 ```
 
-Repeat for `eggroll`, `gradient` and both model sizes. The no-clip code must
-also pass a smoke run; its timing should not simply be assumed identical.
-Run one small save/load/evaluation smoke test for each checkpoint format
-(direct full model, HF ES full model, LoRA adapter), then a representative
-evaluation sample with the original 38,912 token cap. A two-problem sample
-is a functionality check; it is a weak predictor of average evaluation time.
-Only then update the cost assumptions and schedule the 16 production runs.
+Check saving, loading and evaluation of the direct and HF ES checkpoints.
+Time a representative evaluation sample with the original 38,912 token cap.
+A two-problem sample checks functionality but gives a weak timing estimate.
+Update the projection before launching the eight main runs.
+
+After Table 1, probe gradient OPSD including its LoRA checkpoint format
+and verify no-clip timing at each size before scheduling the remaining runs.

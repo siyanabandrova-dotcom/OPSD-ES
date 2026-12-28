@@ -82,41 +82,67 @@ Allow roughly 1 TB of disk for the suite and converted evaluation checkpoints,
 depending on checkpoint contents. `*-timing.json` records compute time, not
 storage or idle instance billing.
 
-## Run on one machine with eight GPUs
+## Run Table 1 first
 
-Inspect the complete commands first (no allocation, model load or output writes):
-
-```bash
-.venv/bin/python experiments/run_suite.py --gpus 8 --eval-gpus 2 --dry-run
-```
-
-Train all 16 configurations sequentially:
+The default suite completes Table 1 for both sizes before any follow-up training.
+Use the same persistent `--run-root` for all commands. Inspect the complete plan
+with `--dry-run` before allocating GPUs.
 
 ```bash
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-.venv/bin/python experiments/run_suite.py --phase train --gpus 8 \
-  --run-root /path/to/experiment-storage/matched
+.venv/bin/python experiments/run_suite.py --stage all --gpus 8 --eval-gpus 2 --dry-run
 ```
 
-Then evaluate on a two-GPU allocation with access to the same storage. Release
-the training allocation first so idle rented GPUs do not inflate the bill:
+For automatic execution on a single machine, remove `--dry-run`. Use
+`--stage main` to stop after Table 1 and review the remaining budget.
+With training and evaluation combined, the order is as follows.
+
+1. For 1.7B, evaluate Base once. Train EggRoll with seeds 42 and 43, then
+   clipped OPSD-ES with seeds 42 and 43. Evaluate each run immediately
+   after training at steps 25, 50, 75 and 100 on AIME24, AIME25 and HMMT25.
+2. Repeat for 4B. This makes eight training runs and 102 dataset evaluations
+   across both sizes, including six Base evaluations.
+3. Validate all 102 summaries and write `table1.md` under the run root.
+   It contains the step-100 table, the exploratory best-per-dataset table
+   and all 32 checkpoint rows by seed. The exploratory table selects each
+   dataset's best checkpoint within each seed before averaging the two seeds.
+4. Only then run gradient OPSD for both sizes and seeds, then OPSD-ES without
+   clipping for both sizes and seeds. These add eight runs and 96 evaluations.
+   The clipped results and Base scores are reused from the first stage.
+
+Even a separate `--stage ablations` command rechecks all main summaries before
+launching a job. A missing or invalid result blocks that stage, even if an old
+Markdown report exists. Regenerate the report alone with the following command.
 
 ```bash
-export CUDA_VISIBLE_DEVICES=0,1
-.venv/bin/python experiments/run_suite.py --phase eval --eval-gpus 2 \
-  --run-root /path/to/experiment-storage/matched
+.venv/bin/python experiments/table1.py /storage/matched
 ```
 
-For training and evaluation in one invocation, use `--phase both` with enough
-visible GPUs for training; it evaluates on the first `--eval-gpus` GPUs.
-The evaluation GPU count defaults to two. TP=8 is also configurable, but has
-not been shown to reduce GPU-hours for these small models.
+## Separate allocations to reduce idle GPU charges
+
+A combined run uses only two of the eight GPUs during evaluation by default.
+If billed for all eight, use the four commands below in order. Release each
+allocation before switching and keep the same storage and environment paths.
+Run each training command with eight visible GPUs and each evaluation command
+with two. Check the first report and the budget before renting more GPUs.
+
+```bash
+# Stage 1. Train on eight GPUs, then evaluate on two GPUs.
+.venv/bin/python experiments/run_suite.py --stage main --phase train --gpus 8 --run-root /storage/matched
+.venv/bin/python experiments/run_suite.py --stage main --phase eval --eval-gpus 2 --run-root /storage/matched
+
+# Stage 2. Run only after /storage/matched/table1.md is ready.
+.venv/bin/python experiments/run_suite.py --stage ablations --phase train --gpus 8 --run-root /storage/matched
+.venv/bin/python experiments/run_suite.py --stage ablations --phase eval --eval-gpus 2 --run-root /storage/matched
+```
+
+Without a stage or method filter, `--phase train` or `--phase eval` covers only
+the main comparison. The combined default `--phase both` covers both stages.
 
 Default evaluation is the original protocol: thinking on, Avg@12, temperature
 1.0, top-p 0.95, top-k disabled, 38,912 maximum new tokens, all three datasets.
 Evaluation seed 1234 is fixed across all methods and training seeds. Base models
 are evaluated once each, not retrained or duplicated for each training seed.
-If overriding `--eval-seed`, pass the same value to `report.py`. The report
+If overriding `--eval-seed`, pass it to both stages, `table1.py` and `report.py`. The report
 checks each summary against the expected seed, dataset, generation parameters,
 sample counts and correctness percentage. Incomplete generations cannot
 produce a completion marker.
@@ -188,26 +214,17 @@ evaluations in result tables.
 .venv/bin/python experiments/report.py /path/to/experiment-storage/matched --best
 ```
 
-The report prints each seed, mean ± sample standard deviation, and the paired
+The full report requires both stages. It prints each seed, mean ± sample standard deviation, and the paired
 clip-minus-no-clip difference. Two seeds give limited evidence about variance.
 Both reports fail with an explicit incomplete message when required results are
 missing. Partial evaluation probes are rejected. Compare accuracy alongside
 GPU-hours; neither the sample counts nor the learning rates are numerically
 equalized between different algorithms.
 
-## Lower-cost evaluation option
+## Partial runs
 
-Decide the reporting protocol before looking at the results. To keep all 16
-trainings and clipping ablations but evaluate only the predetermined final
-checkpoint, add `--eval-steps 100` to the evaluation command:
-
-```bash
-.venv/bin/python experiments/run_suite.py --phase eval --eval-gpus 2 \
-  --eval-steps 100 --run-root /path/to/experiment-storage/matched
-.venv/bin/python experiments/report.py /path/to/experiment-storage/matched
-```
-
-This reduces evaluation from 198 to 54 dataset jobs including the base models.
-It does not reduce training or change the training hyperparameters. Intermediate
-checkpoints remain available for later evaluation. Do not mix this fixed-step
-comparison with numbers selected from the best of four test checkpoints.
+Use `--stage main` with filters such as `--sizes 1.7b` or `--eval-steps 100`
+for a subset. Run the full main evaluation command to fill the missing results
+after all eight trainings. Final-only evaluations cannot unlock the second stage.
+Use `experiments/run.py` only for individual jobs or pilots. It operates
+independently of the suite's Table 1 check.

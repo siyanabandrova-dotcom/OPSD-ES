@@ -5,6 +5,12 @@ Both evaluate with the same protocol: thinking on, temperature 1.0, top-p 0.95, 
 
 ## Matched comparison with two seeds
 
+Run `python experiments/run_suite.py --stage main` for Table 1. This covers
+both sizes, both seeds and all four checkpoints. The suite validates 102
+evaluations and writes `table1.md` in the run directory before allowing
+`--stage ablations`. Use `--stage all` for automatic progression or add
+`--dry-run` to inspect the commands without starting any GPU jobs.
+
 See [experiments/README.md](experiments/README.md) for the complete 16-run suite:
 two sizes, four methods (EggRoll, OPSD-ES clip/no-clip, gradient OPSD), seeds
 42 and 43. The matched protocol uses training completion length 1024,

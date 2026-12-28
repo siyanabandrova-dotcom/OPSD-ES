@@ -17,7 +17,7 @@ SCENARIOS = {
 }
 
 
-def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.20):
+def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.20, stage="all"):
     """100 updates; N=1024, 32 prompts. GPU-hours count occupied GPUs."""
     s = scenario["speedup"]
     g = training_gpus
@@ -47,26 +47,32 @@ def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.2
     to_hours = steps * g / 3600
     training = {
         "1.7b/eggroll": egg17_seconds * to_hours * seeds,
-        "1.7b/es + es-no-clip": es17_seconds * to_hours * seeds * 2,
+        "1.7b/es": es17_seconds * to_hours * seeds,
+        "1.7b/es-no-clip": es17_seconds * to_hours * seeds,
         "1.7b/gradient": scenario["gradient17_gpu_hours_per_run"] * seeds,
         "4b/eggroll": egg4_seconds * to_hours * seeds,
-        "4b/es + es-no-clip": es4_seconds * to_hours * seeds * 2,
+        "4b/es": es4_seconds * to_hours * seeds,
+        "4b/es-no-clip": es4_seconds * to_hours * seeds,
         "4b/gradient": scenario["gradient4_gpu_hours_per_run"] * seeds,
     }
-    # Four trained methods, each seed and checkpoint, plus one base per size.
-    models_evaluated_per_size = 4 * seeds * checkpoints + 1
+    if stage != "all":
+        methods = {"main": {"eggroll", "es"}, "ablations": {"gradient", "es-no-clip"}}[stage]
+        training = {key: v for key, v in training.items() if key.split("/")[1] in methods}
+    # Both base evaluations belong to the main stage and are reused later.
+    models_evaluated_per_size = len(training) // 2 * seeds * checkpoints + int(stage != "ablations")
     eval_4090 = sum(v["wall_seconds"] * v["gpus"] / 3600
                     for v in data["historical_evaluation"].values())
     evaluation = eval_4090 * models_evaluated_per_size / s
     subtotal = sum(training.values()) + evaluation
     return {"training_gpu_hours": training, "evaluation_gpu_hours": evaluation,
             "reserve_gpu_hours": subtotal * reserve, "total_gpu_hours": subtotal * (1 + reserve),
-            "training_runs": 4 * 2 * seeds,
+            "training_runs": len(training) * seeds,
             "dataset_evaluations": 2 * 3 * models_evaluated_per_size}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--stage", choices=["main", "ablations", "all"], default="all")
     p.add_argument("--checkpoints", type=int, choices=[1, 4], default=4)
     p.add_argument("--seeds", type=int, default=2)
     p.add_argument("--training-gpus", type=int, choices=[1, 2, 4, 8, 16, 32], default=8)
@@ -91,7 +97,7 @@ def main():
             assumptions["speedup"] = a.speedup
         if a.es4_update_seconds is not None:
             assumptions["es4_update_seconds"] = a.es4_update_seconds
-        result = estimate(data, assumptions, a.checkpoints, a.seeds, a.training_gpus, a.reserve)
+        result = estimate(data, assumptions, a.checkpoints, a.seeds, a.training_gpus, a.reserve, a.stage)
         result["assumptions"] = assumptions
         result["cost_low"] = result["total_gpu_hours"] * a.price
         result["cost_high"] = result["total_gpu_hours"] * a.price_high
@@ -100,7 +106,7 @@ def main():
         print(json.dumps(rows, indent=2))
         return
     print("Unvalidated planning scenarios; the cautious scenario is NOT an upper bound.")
-    print(f"{a.seeds} seeds, {a.checkpoints} checkpoint(s), 100 training steps, {a.reserve:.0%} reserve")
+    print(f"{a.stage} stage, {a.seeds} seeds, {a.checkpoints} checkpoint(s), 100 training steps, {a.reserve:.0%} reserve")
     print(f"\n| Scenario | Training GPU-h | Evaluation GPU-h | With reserve | ${a.price:.2f}/h | ${a.price_high:.2f}/h |")
     print("|---|---:|---:|---:|---:|---:|")
     for name, r in rows.items():
