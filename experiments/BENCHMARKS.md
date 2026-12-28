@@ -1,5 +1,10 @@
 # Timing evidence and A100 40 GB planning
 
+The following projections use the original training batch sizes.
+The separate `run_all.sh` profile reduces concurrency and adds two 4B
+checks. Its total cost is unknown. A single eight-GPU rental may also
+charge for six idle GPUs during each evaluation.
+
 Measured on **radicho, RTX 4090 24 GB**, on December 27–28, 2026 (Europe/Sofia). No A100 has been
 measured. These short probes validate only the paths/workloads listed below.
 The source measurements are in [radicho-measurements.json](radicho-measurements.json).

@@ -1,7 +1,10 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -29,6 +32,58 @@ class StageTests(unittest.TestCase):
 
     def counts(self, text):
         return text.count(" -m torch.distributed.run "), text.count("/eval/evaluate_math.py ")
+
+    def test_a100_wrapper(self):
+        project = Path(__file__).resolve().parents[1]
+        env = dict(os.environ, RUN_ROOT=str(self.root), CUDA_VISIBLE_DEVICES="")
+        def commands(*args):
+            return subprocess.check_output(["bash", "run_all.sh", *args, "--dry-run"],
+                                           cwd=project, env=env, text=True)
+        for stage, counts in [("probe", (2, 0)), ("main", (10, 102)), ("ablations", (8, 96))]:
+            self.assertEqual(self.counts(commands(stage)), counts)
+        output = commands()
+        self.assertEqual(self.counts(output), (18, 198))
+        jobs = [shlex.split(line) for line in output.splitlines() if " -m torch.distributed.run " in line]
+        for i, job in enumerate(jobs):
+            def value(flag):
+                return job[job.index(flag) + 1]
+            direct = "--pairs" in job
+            self.assertEqual(value("--steps" if direct else "--max_steps"), "1" if i < 2 else "100")
+            if i < 2:
+                self.assertIn("Qwen/Qwen3-4B", job)
+                self.assertIn("--skip-save" if direct else "--skip_final_save", job)
+                self.assertIn("/probe/4b/", value("--output-dir" if direct else "--output_dir"))
+            if direct:
+                self.assertEqual(value("--tensorized-members-per-wave-per-gpu"), "2")
+                self.assertEqual(value("--tensorized-prompt-microbatch-size"), "1")
+                self.assertEqual(value("--score-microbatch-size"), "1")
+                self.assertEqual(value("--pairs"), "512")
+                self.assertEqual(value("--prompt-groups"), "32")
+                if Path(value("--standalone")).parent.name == "opsd_es":
+                    self.assertEqual(value("--generate-microbatch-size"), "1")
+                else:
+                    self.assertNotIn("--generate-microbatch-size", job)
+            else:
+                self.assertEqual(value("--per_device_train_batch_size"), "1")
+                self.assertEqual(value("--gradient_accumulation_steps"), "4")
+                if "--use_es" in job:
+                    self.assertEqual(value("--es_wave_size"), "2")
+                    self.assertEqual(value("--es_population"), "1024")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_failed_probe_stops_before_main(self):
+        project = Path(__file__).resolve().parents[1]
+        launcher = self.root / "run_all.sh"
+        launcher.write_bytes((project / "run_all.sh").read_bytes())
+        fake = self.root / ".venv/bin/python"
+        fake.parent.mkdir(parents=True)
+        fake.write_text('#!/bin/sh\necho "$*" >> called.log\nexit 19\n')
+        fake.chmod(0o700)
+        proc = subprocess.run(["bash", str(launcher)], cwd=self.root, capture_output=True)
+        self.assertEqual(proc.returncode, 19)
+        calls = (self.root / "called.log").read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--steps 1 --skip-save", calls[0])
 
     def test_default_and_split_commands(self):
         text = self.simulate()

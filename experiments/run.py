@@ -39,6 +39,7 @@ def parser():
     p.add_argument("--prompts", type=int, default=32)
     p.add_argument("--completion-length", type=int, default=1024)
     p.add_argument("--prompt-microbatch", type=int, help="Memory knob; does not change prompts per update")
+    p.add_argument("--generate-microbatch", type=int, help="Shared rollout batch for direct 1.7B OPSD-ES")
     p.add_argument("--teacher-microbatch", type=int, default=1)
     p.add_argument("--wave-members", type=int, default=8)
     p.add_argument("--per-device-batch", type=int, default=1)
@@ -62,6 +63,8 @@ def validate(a):
         raise ValueError("eval-num-samples must be positive")
     if a.prompt_microbatch is not None and a.prompt_microbatch < 1:
         raise ValueError("prompt-microbatch must be positive")
+    if a.generate_microbatch is not None and a.generate_microbatch < 1:
+        raise ValueError("generate-microbatch must be positive")
     world = a.gpus * a.nodes
     if a.method in ("eggroll", "es", "es-no-clip") and (a.population // 2) % world:
         raise ValueError("antithetic pairs must divide over training GPUs")
@@ -144,6 +147,8 @@ def train_command(a, model, run):
             "--max-prompt-length", "18976", "--temperature", "1.1", "--top-p", "0.95", "--top-k", "20",
             "--kl-temperature", "1.1", "--token-clip", str(clip),
             "--checkpoint-every", str(a.save_every), "--attn-implementation", a.attn]
+        if a.method != "eggroll" and a.generate_microbatch is not None:
+            cmd += ["--generate-microbatch-size", str(a.generate_microbatch)]
         if a.skip_save:
             cmd += ["--skip-save"]
         return cmd

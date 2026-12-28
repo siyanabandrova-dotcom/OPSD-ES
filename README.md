@@ -5,6 +5,11 @@ Both evaluate with the same protocol: thinking on, temperature 1.0, top-p 0.95, 
 
 ## Matched comparison with two seeds
 
+For **eight A100 40 GB GPUs**, use the [low-memory launch instructions](experiments/README.md#single-node-a100-40-gb).
+After environment setup, `bash run_all.sh main` checks the two 4B training
+methods and runs through Table 1. `bash run_all.sh` also runs the follow-ups.
+These settings have not been measured on A100. Check the rental budget first.
+
 Run `python experiments/run_suite.py --stage main` for Table 1. This covers
 both sizes, both seeds and all four checkpoints. The suite validates 102
 evaluations and writes `table1.md` in the run directory before allowing

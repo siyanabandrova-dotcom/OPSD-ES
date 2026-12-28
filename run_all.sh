@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Single-node A100 40 GB profile. See experiments/README.md for requirements.
+set -euo pipefail
+cd "$(dirname "$0")"
+python_bin=python
+if [[ -x .venv/bin/python ]]; then
+    python_bin=.venv/bin/python
+fi
+root="${RUN_ROOT:-$PWD/runs/a100-40gb}"
+stage=all
+dry=()
+if [[ $# -gt 0 && $1 != --dry-run ]]; then
+    stage=$1
+    shift
+fi
+if [[ $# -gt 0 && $1 == --dry-run ]]; then
+    dry=(--dry-run)
+    shift
+fi
+if [[ $# -ne 0 || ! $stage =~ ^(probe|main|ablations|all)$ ]]; then
+    echo "Usage: bash run_all.sh [probe|main|ablations|all] [--dry-run]" >&2
+    exit 2
+fi
+
+settings=(--gpus 8 --eval-gpus 2 --wave-members 2 --prompt-microbatch 1
+          --teacher-microbatch 1 --generate-microbatch 1 --per-device-batch 1)
+if [[ $stage != ablations ]]; then
+    echo "Checking 4B EggRoll and clipped OPSD-ES on eight GPUs, one update each."
+    "$python_bin" experiments/run_suite.py --stage main --sizes 4b --seeds 42 \
+        --phase train --steps 1 --skip-save --run-root "$root/probe" \
+        "${settings[@]}" "${dry[@]}"
+    if [[ $stage == probe ]]; then
+        exit 0
+    fi
+fi
+
+"$python_bin" experiments/run_suite.py --stage "$stage" --run-root "$root" \
+    "${settings[@]}" "${dry[@]}"
+if [[ $stage != main && ${#dry[@]} -eq 0 ]]; then
+    "$python_bin" experiments/report.py "$root" > "$root/summary.md.tmp"
+    mv "$root/summary.md.tmp" "$root/summary.md"
+    "$python_bin" experiments/report.py "$root" --best > "$root/summary-best.md.tmp"
+    mv "$root/summary-best.md.tmp" "$root/summary-best.md"
+fi

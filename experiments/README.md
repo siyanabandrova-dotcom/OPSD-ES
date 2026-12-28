@@ -82,6 +82,47 @@ Allow roughly 1 TB of disk for the suite and converted evaluation checkpoints,
 depending on checkpoint contents. `*-timing.json` records compute time, not
 storage or idle instance billing.
 
+## Single node A100 40 GB
+
+Use the repository root and the environment above on a machine with eight
+visible GPUs. The launcher prefers `.venv/bin/python`, then `python` on PATH.
+Choose a fresh persistent directory. The default is `runs/a100-40gb`.
+
+```bash
+export RUN_ROOT=/storage/opsd-a100-40gb
+bash run_all.sh --dry-run
+```
+
+Choose **one** command for the intended scope.
+
+| Command | Work scheduled |
+|---|---|
+| `bash run_all.sh probe` | One full-size 4B EggRoll update and one clipped 4B OPSD-ES update, then stop |
+| `bash run_all.sh main` | Run those checks and continue through Table 1 only |
+| `bash run_all.sh` | Run the checks, Table 1, gradient OPSD and no-clip in order |
+| `bash run_all.sh ablations` | After a completed main stage, revalidate Table 1 and run the follow-ups |
+
+Both checks use seed 42, population 1024 and 32 prompts. They write separate
+logs under `$RUN_ROOT/probe`, skip saving weights and never count as results.
+The first failed command stops the launcher. Compatible completed jobs are
+skipped on rerun. An interrupted training job needs manual recovery. A single
+successful update cannot guarantee memory for later prompts, checkpoint
+writes, gradient training or evaluation. No A100 runs have been verified.
+
+The profile sets the smallest supported wave of two opposite perturbations,
+one prompt per microbatch, one teacher example per microbatch and one example
+per device for the HF trainers. Direct 1.7B OPSD-ES also generates one rollout
+at a time. 4B OPSD-ES already scores one member per forward. The change is
+most substantial for EggRoll, whose concurrent generations drop from 32 to
+2 on 1.7B and from 8 to 2 on 4B. Grouping changes can change sampled tokens
+even at a fixed seed. Use this same profile for both stages and both seeds.
+
+**Budget warning.** The smaller batches can increase runtime substantially.
+The previous cost estimates use different batch sizes and exclude the two
+checks. All eight GPUs may be billed while two evaluate. The launcher has
+no automatic cost limit. It writes `table1.md` before follow-ups and
+`summary.md` and `summary-best.md` after both stages.
+
 ## Run Table 1 first
 
 The default suite completes Table 1 for both sizes before any follow-up training.
@@ -118,6 +159,11 @@ Markdown report exists. Regenerate the report alone with the following command.
 ```
 
 ## Separate allocations to reduce idle GPU charges
+
+The commands below use the original batch sizes. To use the same low-memory
+training settings as `run_all.sh`, add `--wave-members 2 --prompt-microbatch 1
+--teacher-microbatch 1 --generate-microbatch 1 --per-device-batch 1` to both
+training commands. Use the same run root for all four commands.
 
 A combined run uses only two of the eight GPUs during evaluation by default.
 If billed for all eight, use the four commands below in order. Release each
