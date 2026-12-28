@@ -10,6 +10,48 @@ DATASETS = ("aime24", "aime25", "hmmt25")
 METHODS = ("eggroll", "es", "es-no-clip", "gradient")
 
 
+def verify_record(path, data):
+    """Verify saved outputs against the evaluator invocation even on a separate stage."""
+    stem = path.name.removesuffix("-summary.json")
+    command = json.loads(path.with_name(stem + "-command.json").read_text())
+    detail = path.with_name(stem + ".json")
+    if not detail.is_file() or detail.stat().st_size != data.get("record_bytes") or not detail.stat().st_size:
+        raise ValueError(f"Missing or truncated generation record: {detail}")
+    def option(flag):
+        if flag not in command or command.index(flag) + 1 >= len(command):
+            raise ValueError(f"Missing {flag} in command for {path}")
+        return command[command.index(flag) + 1]
+
+    # Allow moving the whole archive, retaining size/method/seed/file.
+    if Path(option("--output_file")).parts[-4:] != detail.parts[-4:]:
+        raise ValueError(f"Evaluation output belongs to a different run: {path}")
+    adapter = option("--checkpoint_dir") if "--checkpoint_dir" in command else None
+    if (data.get("base_model") != option("--base_model") or data.get("adapter_path") != adapter
+            or bool(adapter) != (path.parent.parent.name == "gradient")
+            or data["dataset"] != option("--dataset") or str(data["seed"]) != option("--seed")
+            or "--num_samples" in command):
+        raise ValueError(f"Wrong model, adapter or evaluation command for {path}")
+    folder = path.parent
+    method = folder.parent.name
+    if method in METHODS:
+        weights = Path(adapter or data["base_model"])
+        if weights.parent.parts[-3:] != folder.parts[-3:]:
+            raise ValueError(f"Checkpoint belongs to another run: {path}")
+        step = int(stem.rsplit("-checkpoint-", 1)[1])
+        expected = f"checkpoint-{step:04d}" if method == "eggroll" else f"checkpoint-{step}"
+        if weights.name == "final-model" and (method == "eggroll" or
+                (folder.parents[1].name == "1.7b" and method.startswith("es"))):
+            manifest = folder / "experiment.json"
+            if manifest.exists():
+                training = json.loads(manifest.read_text())["command"]
+                if int(training[training.index("--steps") + 1]) != step:
+                    raise ValueError(f"Final model labeled with an earlier step: {path}")
+        elif weights.name != expected and not (
+                method.startswith("es") and folder.parents[1].name == "4b"
+                and weights.name == expected + "_vllm"):
+            raise ValueError(f"Wrong checkpoint step: {path}")
+
+
 def validated_score(path, dataset, eval_seed):
     d = json.loads(path.read_text())
     expected = {"dataset": dataset, "seed": eval_seed, "num_problems": 30,
@@ -25,6 +67,8 @@ def validated_score(path, dataset, eval_seed):
     pct = correct / 360 * 100
     if not math.isclose(pct, float(d["average_at_n_pct"]), abs_tol=1e-6):
         raise ValueError(f"Avg@12 disagrees with the number correct: {path}")
+    if path.parent.name == "base" or path.parent.name.startswith("seed-"):
+        verify_record(path, d)
     return pct
 
 

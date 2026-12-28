@@ -37,6 +37,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from generation_utils import generated_completions, rollout_eos_ids
 
 
 TARGET_MODULES = {
@@ -322,6 +323,7 @@ def generate_student_batch(
     attention_mask = encoded.attention_mask.to(device)
     torch.manual_seed(sample_seed)
     torch.cuda.manual_seed(sample_seed)
+    eos_ids = rollout_eos_ids(model, tokenizer)
     output = model.generate(
         input_ids=input_ids,
         attention_mask=attention_mask,
@@ -332,27 +334,9 @@ def generate_student_batch(
         max_new_tokens=max_completion_length,
         use_cache=True,
         pad_token_id=tokenizer.pad_token_id,
-        eos_token_id=tokenizer.eos_token_id,
+        eos_token_id=eos_ids or None,
     )
-    padded_prompt_length = input_ids.shape[1]
-    completions = []
-    eos_token_id = tokenizer.eos_token_id
-    pad_token_id = tokenizer.pad_token_id
-    for row in output:
-        completion = row[padded_prompt_length:]
-        # ``generate`` right-pads finished rows to the longest completion in
-        # the batch.  Those padding tokens are not part of the trajectory and
-        # must not enter either the reported length or privileged KL fitness.
-        if eos_token_id is not None:
-            eos_positions = (completion == eos_token_id).nonzero(as_tuple=False)
-            if eos_positions.numel():
-                completion = completion[: int(eos_positions[0].item()) + 1]
-        if pad_token_id is not None and pad_token_id != eos_token_id:
-            pad_positions = (completion == pad_token_id).nonzero(as_tuple=False)
-            if pad_positions.numel():
-                completion = completion[: int(pad_positions[0].item())]
-        completions.append(completion.detach())
-    return completions
+    return generated_completions(output, input_ids.shape[1], eos_ids, tokenizer.pad_token_id)
 
 
 def clipped_forward_kl(
@@ -442,6 +426,8 @@ def apply_eggroll_update(
     rank: int,
     device: torch.device,
 ) -> tuple[float, float]:
+    # Transfer once instead of synchronizing the GPU for every score.
+    normalized_fitness = normalized_fitness.detach().cpu()
     groups, population_members = normalized_fitness.shape
     if groups < 1:
         raise ValueError("EGGROLL requires at least one prompt group")

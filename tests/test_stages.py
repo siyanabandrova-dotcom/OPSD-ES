@@ -152,11 +152,30 @@ class StageTests(unittest.TestCase):
             self.assertEqual(len(list(self.root.glob("*/gradient/*/*-summary.json"))), 48)
         _, path = run_suite.run.paths(a)
         path.mkdir(parents=True)
+        if a.method.startswith("es"):
+            cmd = run_suite.run.train_command(a, *run_suite.run.paths(a))
+            (path / "experiment.json").write_text(json.dumps({"command": cmd}))
+            (path / "dataset.json").write_text('{"fingerprint":"fixture"}')
+            (path / "resolved-arguments.json").write_text('{"dataset":{"fingerprint":"fixture"}}')
         for step in ([None] if a.method == "base" else a.eval_steps):
             tag = "base" if step is None else f"checkpoint-{step}"
             correct = {25: {42: 252, 43: 144}, 100: {42: 180, 43: 216}}.get(step, {}).get(a.seed, 108)
             for dataset in a.eval_datasets:
+                out = path / f"{dataset}-avg12-{tag}.json"
+                out.write_text('{"fixture":true}')
+                base = f"Qwen/Qwen3-{a.size.upper()}"
+                adapter = None
+                if a.method == "gradient":
+                    adapter = str(path / tag)
+                elif step:
+                    base = str(run_suite.run.evaluation_checkpoint(a, path, step))
+                command = ["--base_model", base, "--dataset", dataset, "--output_file", str(out),
+                           "--seed", str(a.eval_seed)]
+                if adapter:
+                    command.extend(["--checkpoint_dir", adapter])
+                (path / f"{out.stem}-command.json").write_text(json.dumps(command))
                 data = dict(dataset=dataset, seed=a.eval_seed, num_problems=30, total_solutions=360,
+                            base_model=base, adapter_path=adapter, record_bytes=out.stat().st_size,
                             val_n=12, enable_thinking=True, temperature=1.0, top_p=0.95, top_k=-1,
                             min_p=0, presence_penalty=0, max_new_tokens=38912,
                             average_at_n=correct, average_at_n_pct=correct / 360 * 100)

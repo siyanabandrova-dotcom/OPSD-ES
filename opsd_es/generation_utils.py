@@ -21,6 +21,39 @@ def collect_stop_token_ids(pad_token_id, eos_token_id) -> list[int]:
     return sorted(ids)
 
 
+def rollout_eos_ids(model, tokenizer):
+    """Keep all model stop IDs. Qwen3 uses both end-of-message and end-of-text."""
+    configured = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    return collect_stop_token_ids(tokenizer.eos_token_id, configured)
+
+
+def generated_completions(output, prompt_width, eos_ids, pad_id):
+    """Count the first sampled stop, even if it is also used for later padding."""
+    tokens = output[:, prompt_width:]
+    if not tokens.shape[1]:
+        raise ValueError("Generation returned no completion tokens")
+    _, mask = truncate_after_stop(tokens, eos_ids, pad_id)
+    return [row[:n].detach() for row, n in zip(tokens, mask.sum(dim=1).tolist())]
+
+
+def completion_logits(model, input_ids, attention_mask, prompt_width):
+    """Return causal predictions from prompt_width - 1 through the penultimate token.
+
+    With right padding, use the shortest prompt width and offset each row's
+    completion inside this common window. Do not materialize the vocabulary
+    projection for a long privileged prompt on Qwen3.
+    """
+    count = input_ids.shape[1] - prompt_width + 1
+    if prompt_width < 1 or count < 2:
+        raise ValueError("Scoring requires both a prompt and a completion")
+    config = getattr(getattr(model, "module", model), "config", None)
+    kwargs = {"logits_to_keep": count} if getattr(config, "model_type", None) == "qwen3" else {}
+    logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **kwargs).logits
+    if logits.shape[1] < count:
+        raise ValueError("Model returned too few logits for the completion")
+    return logits[:, -count:-1, :]
+
+
 def repad_sequences(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor | None,

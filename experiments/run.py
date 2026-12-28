@@ -121,6 +121,24 @@ def evaluation_checkpoint(a, run, step):
     return run / f"checkpoint-{step}"
 
 
+def verify_checkpoint(checkpoint, *, adapter=False):
+    """Check all expected weight files before starting the evaluation workers."""
+    def present(path):
+        return path.is_file() and path.stat().st_size > 0
+
+    if adapter:
+        if not present(checkpoint / "adapter_config.json") or not any(
+                present(checkpoint / name) for name in ("adapter_model.safetensors", "adapter_model.bin")):
+            raise FileNotFoundError(f"Missing LoRA checkpoint: {checkpoint}")
+        return
+    index = checkpoint / "model.safetensors.index.json"
+    shards = (set(json.loads(index.read_text())["weight_map"].values()) if index.exists()
+              else {"model.safetensors"})
+    if not present(checkpoint / "config.json") or not shards or not all(
+            present(checkpoint / name) for name in shards):
+        raise FileNotFoundError(f"Missing or incomplete checkpoint: {checkpoint}")
+
+
 def source_hash():
     digest = hashlib.sha256()
     for folder in ("experiments", "opsd_es", "eggroll_baseline"):
@@ -128,6 +146,52 @@ def source_hash():
             digest.update(str(path.relative_to(ROOT)).encode())
             digest.update(path.read_bytes())
     return digest.hexdigest()
+
+
+def verify_training(a, folder):
+    """A zero exit code alone is insufficient to mark an entire run complete."""
+    direct = a.method == "eggroll" or (a.size == "1.7b" and a.method.startswith("es"))
+    log = folder / ("train-metrics.jsonl" if direct else "step-timings.jsonl")
+    rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+    if [row["step"] for row in rows] != list(range(1, a.steps + 1)):
+        raise ValueError(f"Expected exactly {a.steps} consecutive training steps in {log}")
+    if direct:
+        summary = json.loads((folder / "train-summary.json").read_text())
+        if summary["status"] != "complete" or summary["last_metrics"]["step"] != a.steps:
+            raise ValueError(f"Invalid training summary at {folder}")
+        if any(row["population_members"] != a.population for row in rows):
+            raise ValueError(f"Unexpected population in {log}")
+        if a.method == "eggroll":
+            valid = all(row["members_per_prompt"] * a.prompts == a.population
+                        and row["member_rollouts"] == row["step"] * a.population for row in rows)
+        else:
+            valid = all(row["center_rollouts"] == row["step"] * a.prompts for row in rows)
+        if not valid:
+            raise ValueError(f"Unexpected rollout count in {log}")
+    elif a.method.startswith("es"):
+        phases = folder / "es-phase-timings.jsonl"
+        updates = [json.loads(line) for line in phases.read_text().splitlines() if line.strip()]
+        if [(r["step"], r["population"], r["prompts"]) for r in updates] != [
+                (step, a.population, a.prompts) for step in range(1, a.steps + 1)]:
+            raise ValueError(f"Missing or mismatched ES update in {phases}")
+
+
+def check_clip_pair(clipped, unclipped):
+    """Compare actual launch manifests, ignoring only output location and clipping."""
+    def normalized(manifest, expected):
+        cmd = list(manifest["command"])
+        direct = "--pairs" in cmd
+        flag = "--token-clip" if direct else "--jsd_token_clip"
+        out = "--output-dir" if direct else "--output_dir"
+        pos = cmd.index(flag) + 1
+        if float(cmd[pos]) != expected:
+            raise ValueError(f"Unexpected clipping threshold for {flag}, expected {expected}")
+        cmd[pos] = "<clip>"
+        cmd[cmd.index(out) + 1] = "<output>"
+        return {**manifest, "command": cmd}
+
+    if normalized(clipped, .05) != normalized(unclipped, 0):
+        raise ValueError("Clipping pair differs beyond output directory and clipping threshold")
 
 
 def train_command(a, model, run):
@@ -198,6 +262,11 @@ def execute(cmd, run, name, gpus, dry=False, env=None):
     (run / f"{name}-timing.json").write_text(json.dumps(record, indent=2) + "\n")
     if result.returncode:
         raise RuntimeError(f"Command failed ({result.returncode}); see {run / (name + '.log')}")
+    if name.startswith("eval-") and "--num_samples" not in cmd:
+        from report import validated_score
+        out = Path(cmd[cmd.index("--output_file") + 1])
+        validated_score(out.with_name(out.stem + "-summary.json"), cmd[cmd.index("--dataset") + 1],
+                        int(cmd[cmd.index("--seed") + 1]))
 
 
 def evaluation_groups(a, env):
@@ -247,9 +316,12 @@ def main(argv=None):
     a = parser().parse_args(argv)
     validate(a)
     model, run = paths(a)
+    config = run / "experiment.json"
+    done = run / f"train-rank{a.node_rank}.complete.json"
+    clip_config = run.parents[1] / "es" / run.name / "experiment.json"
     env = dict(os.environ)
     groups = evaluation_groups(a, env) if a.phase != "train" else []
-    env.setdefault("WANDB_MODE", "disabled")
+    env["WANDB_MODE"] = "disabled"
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
     env.setdefault("OMP_NUM_THREADS", "2")
@@ -265,14 +337,18 @@ def main(argv=None):
                     "prompt_microbatch": env["ES_PROMPT_MICROBATCH"], "source_sha256": source_hash()}
         # Node ranks have different rendezvous arguments but the same experiment.
         stable = {**manifest, "command": [c for c in cmd if not c.startswith("--node_rank=")]}
-        config = run / "experiment.json"
-        done = run / f"train-rank{a.node_rank}.complete.json"
         if not a.dry_run:
+            log = run / f"train-rank{a.node_rank}.log"
+            if not done.exists() and log.exists():
+                raise ValueError(f"Incomplete previous run at {run}; preserve it and use a new --run-root")
+            if a.method == "es-no-clip" and clip_config.exists():
+                check_clip_pair(json.loads(clip_config.read_text()), stable)
             if config.exists() and json.loads(config.read_text()) != stable:
                 raise ValueError(f"Configuration differs from {config}; use a fresh --run-root")
-            if not config.exists() and (run / "train-metrics.jsonl").exists():
+            if not config.exists() and any((run / name).exists() for name in
+                                           ("train-metrics.jsonl", "step-timings.jsonl", done.name, "train-rank0.log")):
                 raise ValueError("Existing untracked run; choose a fresh --run-root")
-            if a.node_rank == 0:
+            if a.node_rank == 0 and not done.exists():
                 pending = config.with_suffix(".json.tmp")
                 pending.write_text(json.dumps(stable, indent=2) + "\n")
                 pending.replace(config)
@@ -286,24 +362,34 @@ def main(argv=None):
                     rev = revision.read_text().strip() if revision.exists() else "source-sha256:" + stable["source_sha256"]
                 (run / "revision.txt").write_text(rev + "\n")
         if not a.dry_run and done.exists():
+            if json.loads(done.read_text()).get("complete") is not True:
+                raise ValueError(f"Invalid completion record: {done}")
+            if a.node_rank == 0:
+                verify_training(a, run)
             print(f"Training already complete: {run}")
         else:
-            log = run / f"train-rank{a.node_rank}.log"
-            if not a.dry_run and log.exists():
-                raise ValueError(f"Incomplete previous run at {run}; preserve it and use a new --run-root")
             execute(cmd, run, f"train-rank{a.node_rank}", a.gpus * a.nodes, a.dry_run, env)
             if not a.dry_run:
-                done.write_text(json.dumps({"complete": True}) + "\n")
+                if a.node_rank == 0:
+                    verify_training(a, run)
+                pending = done.with_suffix(".tmp")
+                pending.write_text(json.dumps({"complete": True}) + "\n")
+                pending.replace(done)
     if a.node_rank != 0 or a.phase == "train":
         return
-    if not a.dry_run and a.method != "base" and (run / "experiment.json").exists():
-        training = json.loads((run / "experiment.json").read_text())["command"]
+    if not a.dry_run and a.method != "base" and config.exists():
+        manifest = json.loads(config.read_text())
+        training = manifest["command"]
+        if not done.exists() or json.loads(done.read_text()).get("complete") is not True:
+            raise ValueError(f"Training has no valid completion record: {run}")
+        if a.method == "es-no-clip" and clip_config.exists():
+            check_clip_pair(json.loads(clip_config.read_text()), manifest)
         step_flag = "--steps" if "--steps" in training else "--max_steps"
         model_flag = "--model" if "--model" in training else "--model_name_or_path"
         trained_steps = int(training[training.index(step_flag) + 1])
         if a.steps != trained_steps:
             raise ValueError(f"Training used --steps {trained_steps}, got {a.steps}. Select checkpoints with --eval-steps.")
-        if a.method == "gradient" and training[training.index(model_flag) + 1] != model:
+        if training[training.index(model_flag) + 1] != model:
             raise ValueError("Evaluation must use the same starting --model as training")
     steps = [None] if a.method == "base" else a.eval_steps
     jobs = []
@@ -312,17 +398,18 @@ def main(argv=None):
         extra = []
         if a.method != "base":
             checkpoint = evaluation_checkpoint(a, run, step)
+            if not a.dry_run:
+                verify_checkpoint(checkpoint, adapter=a.method == "gradient")
             if a.method == "gradient":
-                if not a.dry_run and not (checkpoint / "adapter_config.json").exists():
-                    raise FileNotFoundError(f"Missing LoRA checkpoint: {checkpoint}")
                 extra = ["--checkpoint_dir", str(checkpoint)]
             else:
-                if not a.dry_run and not (checkpoint / "config.json").exists():
-                    raise FileNotFoundError(f"Missing checkpoint: {checkpoint}")
-                if a.size == "4b" and a.method.startswith("es"):
+                if (a.size == "4b" and a.method.startswith("es")
+                        and (a.dry_run or not (checkpoint / ".vllm_stripped").is_file())):
                     execute([sys.executable, str(ROOT / "opsd_es/fix_eggroll_checkpoint_for_vllm.py"), str(checkpoint)],
                             run, f"prepare-{step}", 0, a.dry_run, env)
                     checkpoint = checkpoint.with_name(checkpoint.name + "_vllm")
+                    if not a.dry_run:
+                        verify_checkpoint(checkpoint)
                 base = str(checkpoint)
         for dataset in a.eval_datasets:
             tag = "base" if step is None else f"checkpoint-{step}"
@@ -347,7 +434,11 @@ def main(argv=None):
                 print(f"Evaluation already complete: {summary}")
                 continue
             if not a.dry_run:
-                eval_config.write_text(json.dumps(cmd, indent=2) + "\n")
+                if eval_config.exists() and json.loads(eval_config.read_text()) != cmd:
+                    raise ValueError(f"Evaluation command differs from {eval_config}")
+                pending = eval_config.with_suffix(".tmp")
+                pending.write_text(json.dumps(cmd, indent=2) + "\n")
+                pending.replace(eval_config)
             jobs.append((cmd, f"eval-{dataset}-{tag}"))
     evaluate_jobs(jobs, a, run, env, groups)
     if a.method != "base" and a.eval_num_samples is None:

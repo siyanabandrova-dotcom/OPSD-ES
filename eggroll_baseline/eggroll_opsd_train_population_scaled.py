@@ -28,6 +28,7 @@ import json
 import math
 import os
 import random
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,12 +40,12 @@ import torch.nn.functional as F
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-try:
-    from math_verify import parse as parse_math
-    from math_verify import verify as verify_math
-except ImportError:
-    parse_math = None
-    verify_math = None
+# This script can be launched directly from the baseline directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from opsd_es.generation_utils import generated_completions, rollout_eos_ids
+
+from math_verify import parse as parse_math
+from math_verify import verify as verify_math
 
 
 TARGET_MODULES = {
@@ -341,8 +342,6 @@ def grade_answer(predicted: str | None, ground_truth: str) -> bool:
     if predicted == ground_truth:
         return True
     try:
-        if parse_math is None or verify_math is None:
-            raise RuntimeError("math_verify is unavailable")
         if "$" not in predicted:
             predicted = f"${predicted}$"
         if "$" not in ground_truth:
@@ -410,6 +409,7 @@ def generate_student_from_ids(
 ) -> list[torch.Tensor]:
     torch.manual_seed(sample_seed)
     torch.cuda.manual_seed(sample_seed)
+    eos_ids = rollout_eos_ids(model, tokenizer)
     output = model.generate(
         input_ids=input_ids,
         attention_mask=attention_mask,
@@ -420,27 +420,9 @@ def generate_student_from_ids(
         max_new_tokens=max_completion_length,
         use_cache=True,
         pad_token_id=tokenizer.pad_token_id,
-        eos_token_id=tokenizer.eos_token_id,
+        eos_token_id=eos_ids or None,
     )
-    padded_prompt_length = input_ids.shape[1]
-    completions = []
-    eos_token_id = tokenizer.eos_token_id
-    pad_token_id = tokenizer.pad_token_id
-    for row in output:
-        completion = row[padded_prompt_length:]
-        # ``generate`` right-pads finished rows to the longest completion in
-        # the batch.  Those padding tokens are not part of the trajectory and
-        # must not enter either the reported length or privileged KL fitness.
-        if eos_token_id is not None:
-            eos_positions = (completion == eos_token_id).nonzero(as_tuple=False)
-            if eos_positions.numel():
-                completion = completion[: int(eos_positions[0].item()) + 1]
-        if pad_token_id is not None and pad_token_id != eos_token_id:
-            pad_positions = (completion == pad_token_id).nonzero(as_tuple=False)
-            if pad_positions.numel():
-                completion = completion[: int(pad_positions[0].item())]
-        completions.append(completion.detach())
-    return completions
+    return generated_completions(output, input_ids.shape[1], eos_ids, tokenizer.pad_token_id)
 
 
 @torch.inference_mode()
@@ -567,6 +549,8 @@ def apply_eggroll_update(
     rank: int,
     device: torch.device,
 ) -> tuple[float, float]:
+    # Transfer once instead of synchronizing the GPU for every score.
+    normalized_fitness = normalized_fitness.detach().cpu()
     groups, population_members = normalized_fitness.shape
     if groups < 1:
         raise ValueError("EGGROLL requires at least one prompt group")

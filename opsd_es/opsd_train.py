@@ -181,8 +181,8 @@ class CustomScriptArguments(ScriptArguments):
     es_wave_size: int = field(
         default=8,
         metadata={
-            "help": "Signed members per perturbation forward (4 antithetic pairs). "
-            "Paired with prompt microbatch 2 so one forward is 8 x 2 = 16 sequences."
+            "help": "Signed members per wave (8 means 4 antithetic pairs). "
+            "Each member is scored in a separate forward pass."
         },
     )
 
@@ -267,8 +267,8 @@ if __name__ == "__main__":
             "fixed_teacher=True requires use_peft=True. As the fixed teacher is implemented by disabling LoRA adapters."
         )
 
-    # Only initialize wandb on main process (LOCAL_RANK 0 or not set)
-    if os.environ.get("LOCAL_RANK", "0") == "0":
+    # Initialize W&B only when requested, on the global main process.
+    if "wandb" in (training_args.report_to or []) and os.environ.get("RANK", "0") == "0":
         wandb.init(
             entity=training_args.wandb_entity,
             project=training_args.wandb_project,
@@ -354,6 +354,9 @@ if __name__ == "__main__":
     if quantization_config is None:
         model_kwargs["device_map"] = None
     training_args.model_init_kwargs = model_kwargs
+    # The custom collator formats problem + solution. Generic SFT preprocessing
+    # would tokenize the unused conversation column on every new machine.
+    training_args.dataset_kwargs = {**(training_args.dataset_kwargs or {}), "skip_prepare_dataset": True}
 
     # No separate teacher model needed - we use the same model with privileged info
 

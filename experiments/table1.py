@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Validate the evaluations for a comparison and atomically publish its table."""
 import argparse
+import json
 from pathlib import Path
 from statistics import mean, stdev
 from tempfile import NamedTemporaryFile
 
 from report import DATASETS, base_score, validated_score
+from run import check_clip_pair
 
 SIZES = ("1.7b", "4b")
 SEEDS = (42, 43)
@@ -18,6 +20,18 @@ TABLES = {
 }
 LABELS = {"eggroll": "EGGROLL", "es": "OPSD-ES", "gradient": "Gradient OPSD",
           "es-no-clip": "OPSD-ES no clip"}
+
+
+def verify_ablation(root, size, seed):
+    folders = [root / size / method / f"seed-{seed}" for method in ("es", "es-no-clip")]
+    check_clip_pair(*(json.loads((f / "experiment.json").read_text()) for f in folders))
+    def dataset(folder):
+        if size == "1.7b":
+            return json.loads((folder / "dataset.json").read_text())
+        return json.loads((folder / "resolved-arguments.json").read_text())["dataset"]
+    clipped, unclipped = map(dataset, folders)
+    if not clipped.get("fingerprint") or clipped != unclipped:
+        raise ValueError(f"Different or unverified training datasets for {size}, seed {seed}")
 
 
 def write_table(root, eval_seed=1234, number=1):
@@ -36,6 +50,8 @@ def write_table(root, eval_seed=1234, number=1):
             paired = []
             for seed in SEEDS:
                 folder = root / size / method / f"seed-{seed}"
+                if number == 3 and method == "es-no-clip":
+                    verify_ablation(root, size, seed)
                 rows = []
                 for step in STEPS:
                     cells = [validated_score(folder / f"{d}-avg12-checkpoint-{step}-summary.json",

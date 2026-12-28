@@ -14,7 +14,7 @@ where L is OPSD's full-vocabulary, pointwise-clipped forward KL from the fixed
 privileged teacher to the non-privileged student.  A center-policy baseline
 would cancel algebraically after population centering, so it is not computed.
 The privileged teacher distributions are cached once per trajectory on each
-worker and reused for both members of that worker's antithetic pair.  With
+worker and reused for all antithetic pairs assigned to that worker.  With
 mirrored members, the update is proportional to (L_minus - L_plus) times the
 positive noise direction, which descends the shared-rollout distillation loss.
 """
@@ -34,6 +34,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from generation_utils import completion_logits
 
 from eggroll_opsd_train_population_scaled import (
     append_jsonl,
@@ -229,15 +230,12 @@ def cache_privileged_teacher_distributions(
         input_ids, attention_mask = pad_sequences(
             sequences, pad_token_id=pad_token_id, device=device
         )
-        outputs = teacher(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            use_cache=False,
-        )
+        width = min(prompt.numel() for prompt in batch_prompts)
+        window = completion_logits(teacher, input_ids, attention_mask, width)
         for row, completion in enumerate(batch_completions):
             completion_length = int(completion.numel())
-            completion_start = int(batch_prompts[row].numel()) - 1
-            logits = outputs.logits[
+            completion_start = int(batch_prompts[row].numel()) - width
+            logits = window[
                 row, completion_start : completion_start + completion_length
             ]
             cache = torch.empty(
@@ -251,7 +249,8 @@ def cache_privileged_teacher_distributions(
                     ).cpu()
                 )
             caches.append(cache)
-        del outputs, input_ids, attention_mask, sequences
+            del logits
+        del window, input_ids, attention_mask, sequences
     return caches
 
 
@@ -387,16 +386,13 @@ def tensorized_policy_divergences_from_cache(
         input_ids, attention_mask = pad_sequences(
             sequences, pad_token_id=pad_token_id, device=device
         )
-        outputs = policy(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            use_cache=False,
-        )
+        width = min(prompt.numel() for prompt in batch_prompts)
+        window = completion_logits(policy, input_ids, attention_mask, width)
         for prompt_row, completion in enumerate(batch_completions):
             completion_length = int(completion.numel())
-            completion_start = int(batch_prompts[prompt_row].numel()) - 1
+            completion_start = int(batch_prompts[prompt_row].numel()) - width
             row_start = prompt_row * member_count
-            member_logits = outputs.logits[
+            member_logits = window[
                 row_start : row_start + member_count,
                 completion_start : completion_start + completion_length,
             ]
@@ -408,7 +404,8 @@ def tensorized_policy_divergences_from_cache(
             )
             clipped_by_prompt.append(clipped.cpu())
             true_by_prompt.append(true_kl.cpu())
-        del outputs, input_ids, attention_mask, sequences, base_sequences
+            del member_logits
+        del window, input_ids, attention_mask, sequences, base_sequences
     # [prompts, members] -> [members, prompts]
     return torch.stack(clipped_by_prompt).T, torch.stack(true_by_prompt).T
 
@@ -580,7 +577,7 @@ def main() -> None:
                 {
                     **vars(args),
                     "world_size": world_size,
-                    "fitness": "negative_perturbed_clipped_kl",
+                    "fitness": "negative_perturbed_clipped_kl" if args.token_clip > 0 else "negative_perturbed_kl",
                     "center_kl_evaluations": 0,
                     "rollout_policy": "current_unperturbed_center",
                     "kl_direction": "teacher_to_student",

@@ -101,7 +101,9 @@ class ProtocolTests(unittest.TestCase):
                 for name in names:
                     (folder / name).mkdir(parents=True)
                     (folder / name / "config.json").write_text("{}")
-                (folder / "experiment.json").write_text(json.dumps({"command": ["--steps", "100"]}))
+                    (folder / name / "model.safetensors").write_bytes(b"fixture")
+                (folder / "experiment.json").write_text(json.dumps({"command": ["--steps", "100", "--model", "Qwen/Qwen3-" + size.upper()]}))
+                (folder / "train-rank0.complete.json").write_text('{"complete":true}')
                 flags = ["--run-root", tmp, "--size", size, "--method", "eggroll",
                          "--phase", "eval", "--eval-datasets", "aime24"]
                 with patch.object(run, "execute") as launch:

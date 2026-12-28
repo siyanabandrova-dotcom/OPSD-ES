@@ -329,7 +329,7 @@ def evaluate_math500(
         elif dataset_name.lower() == "aime25":
             problem = example["problem"]
             gt_answer = str(example["answer"])
-            question_id = example.get("problem_idx", None)
+            question_id = example.get("problem_idx", example.get("id"))
         elif dataset_name.lower() == "hmmt25":
             problem = example["problem"]
             gt_answer = str(example["answer"])
@@ -396,6 +396,11 @@ def evaluate_math500(
     for idx, output in enumerate(outputs):
         if len(output.outputs) != val_n:
             raise ValueError(f"Problem {idx}: expected {val_n} solutions, received {len(output.outputs)}")
+        if sorted(sample.index for sample in output.outputs) != list(range(val_n)):
+            raise ValueError(f"Missing or duplicated sample index for problem {idx}")
+        for sample in output.outputs:
+            if sample.finish_reason not in ("stop", "length") or not len(sample.token_ids):
+                raise ValueError(f"Unfinished generation for problem {idx}, sample {sample.index}")
     generated_tokens = sum(len(sample.token_ids) for output in outputs for sample in output.outputs)
 
     # Process results
@@ -565,6 +570,8 @@ def evaluate_math500(
         # The summary is the completion marker. Publish it only after the
         # complete generation record has been written successfully.
         for path, data in ((output_path, summary), (compact_path, compact)):
+            if path == compact_path:
+                compact["record_bytes"] = output_path.stat().st_size
             pending = path.with_suffix(path.suffix + ".tmp")
             with pending.open("w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)

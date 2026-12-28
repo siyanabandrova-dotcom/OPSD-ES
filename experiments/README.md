@@ -64,7 +64,7 @@ Use Python 3.11 and a CUDA driver compatible with the selected PyTorch/vLLM whee
 python3.11 -m venv .venv
 .venv/bin/pip install -r requirements-matched.txt
 .venv/bin/pip install flash-attn==2.8.3 --no-build-isolation
-.venv/bin/python -m unittest discover -s tests -v
+CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 .venv/bin/python -m unittest discover -s tests -v
 ```
 
 Use a fresh environment: this DDP protocol does not require DeepSpeed. An unrelated
@@ -113,6 +113,19 @@ The first failed command stops the launcher. Compatible completed jobs are
 skipped on rerun. An interrupted training job needs manual recovery. A single
 successful update cannot guarantee memory for later prompts, checkpoint
 writes, gradient training or evaluation. No A100 runs have been verified.
+
+Use a new `RUN_ROOT` when switching from an earlier release. Keep the same
+root, code and environment when rerunning this release. The driver validates
+step logs and ES rollout counts, model shards or LoRA weights, evaluation
+commands and the size of each generation file. Keep the command files and
+training metadata with the results. Rebuilding Table 3 also checks the
+training commands and dataset fingerprints for the two clipping settings.
+Earlier summaries lack some of these fields and cannot be reused directly.
+
+The CPU tests include a randomly initialized miniature Qwen3 with a LoRA
+adapter and a simulation of the three-stage suite. The simulation substitutes
+local files for GPU results and checks reruns, missing evaluations and
+inconsistent metadata. It does not measure throughput or VRAM.
 
 The launcher uses the original wave of eight members. EggRoll uses prompt
 microbatches of four for 1.7B and one for 4B. OPSD-ES uses two for 1.7B and

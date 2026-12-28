@@ -47,40 +47,8 @@ wait_gpus_free() {
   return 1
 }
 
-reap_eval_workers() {
-  python3 - <<'PY'
-import os, signal, time
-needles = ("evaluate_math_sharded.py", "evaluate_math.py", "VllmWorker", "EngineCore")
-me = os.getpid()
-killed = []
-for name in os.listdir("/proc"):
-    if not name.isdigit():
-        continue
-    pid = int(name)
-    if pid == me:
-        continue
-    try:
-        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace")
-        uid = os.stat(f"/proc/{pid}").st_uid
-    except OSError:
-        continue
-    if uid != os.getuid():
-        continue
-    if any(n in cmd for n in needles):
-        try:
-            os.kill(pid, signal.SIGTERM)
-            killed.append(pid)
-        except OSError:
-            pass
-time.sleep(3)
-for pid in killed:
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
-print("REAPED", killed)
-PY
-}
+# Never terminate other evaluation processes on a shared host.
+
 
 write_table() {
   "$VENV/bin/python" - <<'PY' "$SUMMARY_JSON" $DATASETS -- $EVAL_STEPS
@@ -205,7 +173,6 @@ for dataset in $DATASETS; do
     attempt=1
     step_ok=0
     while (( attempt <= MAX_RETRIES )); do
-      reap_eval_workers
       wait_gpus_free || true
       echo "EVAL_START dataset=$dataset step=$step attempt=$attempt/$MAX_RETRIES ckpt=$ckpt util=$GPU_MEM_UTIL tp=$NPROC at=$(date -Is)"
       "$VENV/bin/python" evaluate_math.py \
@@ -250,7 +217,6 @@ PY
         cp -a "$log" "${log}.attempt${attempt}" || true
         echo "EVAL_LOG_TAIL dataset=$dataset step=$step"; tail -n 40 "$log" || true
       fi
-      reap_eval_workers
       sleep 10
       attempt=$((attempt + 1))
     done
