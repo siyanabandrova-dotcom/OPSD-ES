@@ -36,6 +36,21 @@ parameterizations; this is not an isolated comparison of optimizers or an
 equal-compute experiment. Different trainers can order/sample data differently
 even with the same seed. The clip/no-clip pair uses the same trainer and settings.
 
+Clipping caps each vocabulary contribution to the forward KL before summing
+over the vocabulary. A threshold of zero disables the cap. A clipped score
+can be negative because individual contributions can be negative.
+
+EggRoll checks the last boxed reference answer, with the dataset's `Answer`
+field as a fallback for malformed or empty boxes. If neither is usable, all
+members for that task receive zero reward. The task stays in the original order
+and is counted in `prompts_without_target`. Both reward and benchmark grading
+accept nonempty exact matches before mathematical equivalence checking.
+An audit of the cached training split for seeds 42 and 43 found one missing
+target per 3,200 selected tasks for each seed. The previous grader rejected
+38 self-matches per seed, including that empty target. Regrading 2,160 stored
+base-model generations from both sizes changed zero correctness labels.
+These checks do not establish how many earlier training rewards were affected.
+
 The gradient settings above match the local canonical gradient launchers (including
 `--fixed_teacher`); they are explicit settings for these new runs, not proof of
 the provenance of previously published numbers. Training uses Hugging Face
@@ -101,6 +116,10 @@ Default evaluation is the original protocol: thinking on, Avg@12, temperature
 1.0, top-p 0.95, top-k disabled, 38,912 maximum new tokens, all three datasets.
 Evaluation seed 1234 is fixed across all methods and training seeds. Base models
 are evaluated once each, not retrained or duplicated for each training seed.
+If overriding `--eval-seed`, pass the same value to `report.py`. The report
+checks each summary against the expected seed, dataset, generation parameters,
+sample counts and correctness percentage. Incomplete generations cannot
+produce a completion marker.
 
 Monitor each run's `train-rank0.log` and `eval-*.log`. The driver prints the exact
 command; subprocess output is stored in these files. Each run also records
@@ -120,6 +139,9 @@ Methods: `eggroll`, `es`, `es-no-clip`, `gradient`; sizes: `1.7b`, `4b`.
 Clip and no-clip must have the same seed, hardware, microbatches and all other
 settings. `--token-clip 0` now disables clipping in the direct trainer; older
 versions of the direct trainer incorrectly clipped at zero with that argument.
+When evaluating separately, keep `--steps` equal to the original training
+length. Select individual checkpoints with `--eval-steps`. For gradient runs
+use the same base model identifier in both phases.
 
 ## Two-node 4B training (optional)
 

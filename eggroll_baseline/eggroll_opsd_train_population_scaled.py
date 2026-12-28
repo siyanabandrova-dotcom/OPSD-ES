@@ -331,8 +331,15 @@ def extract_boxed_answer(text: str) -> str | None:
 
 def grade_answer(predicted: str | None, ground_truth: str) -> bool:
     """Same math_verify grader as eval/evaluate_math.py."""
-    if predicted is None:
+    if predicted is None or ground_truth is None:
         return False
+    predicted, ground_truth = str(predicted).strip(), str(ground_truth).strip()
+    if not predicted or not ground_truth:
+        return False
+    # Math-Verify can return empty parse lists for valid text and LaTeX.
+    # An exact, nonempty answer must still earn the correctness reward.
+    if predicted == ground_truth:
+        return True
     try:
         if parse_math is None or verify_math is None:
             raise RuntimeError("math_verify is unavailable")
@@ -349,15 +356,18 @@ def grade_answer(predicted: str | None, ground_truth: str) -> bool:
         return pred_norm == gt_norm
 
 
-def ground_truth_from_solution(solution: str) -> str:
+def ground_truth_from_solution(solution: str, answer=None) -> str:
+    """Never use a full reasoning transcript as the expected answer."""
     boxed = extract_boxed_answer(solution)
-    return boxed if boxed is not None else solution
+    if boxed:
+        return boxed
+    return str(answer).strip() if answer is not None else ""
 
 
 def boxed_correctness_reward(tokenizer, completion: torch.Tensor, ground_truth: str) -> tuple[float, float]:
     text = tokenizer.decode(completion, skip_special_tokens=True)
     predicted = extract_boxed_answer(text)
-    formatted = 0.0 if predicted is None else 1.0
+    formatted = float(bool(predicted))
     reward = 1.0 if grade_answer(predicted, ground_truth) else 0.0
     return reward, formatted
 
@@ -485,7 +495,8 @@ def clipped_forward_kl(
         s = F.log_softmax(student_logits[start:stop] / temperature, dim=-1)
         t = F.log_softmax(teacher_logits[start:stop] / temperature, dim=-1)
         pointwise = F.kl_div(s, t, reduction="none", log_target=True)
-        pointwise = pointwise.clamp(max=token_clip)
+        if token_clip > 0:
+            pointwise = pointwise.clamp(max=token_clip)
         total += pointwise.float().sum()
         del s, t, pointwise
     return float((total / max(token_count, 1)).item())
@@ -637,6 +648,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.token_clip < 0:
+        raise ValueError("token-clip must be nonnegative (0 disables clipping)")
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size < 2 or world_size % 2:

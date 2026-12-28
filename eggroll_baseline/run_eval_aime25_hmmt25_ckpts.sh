@@ -27,6 +27,10 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 
 mkdir -p "$PERSIST_RUN" "$LOCAL_RUN"
 
+has_weights() {
+  [[ -f "$1/model.safetensors" || -f "$1/model.safetensors.index.json" ]]
+}
+
 wait_gpus_free() {
   local i n
   for i in $(seq 1 45); do
@@ -150,16 +154,16 @@ resolve_ckpt() {
   local step4
   step4="$(printf '%04d' "$step")"
   local ckpt="$LOCAL_RUN/checkpoint-${step4}"
-  if [[ -f "$ckpt/model.safetensors" ]]; then
+  if has_weights "$ckpt"; then
     printf '%s' "$ckpt"
     return 0
   fi
   ckpt="$LOCAL_RUN/checkpoint-${step}"
-  if [[ -f "$ckpt/model.safetensors" ]]; then
+  if has_weights "$ckpt"; then
     printf '%s' "$ckpt"
     return 0
   fi
-  if [[ "$step" == "100" && -f "$LOCAL_RUN/final-model/model.safetensors" ]]; then
+  if [[ "$step" == "100" ]] && has_weights "$LOCAL_RUN/final-model"; then
     printf '%s' "$LOCAL_RUN/final-model"
     return 0
   fi
@@ -190,7 +194,7 @@ for dataset in $DATASETS; do
       write_table
       continue
     fi
-    if [[ -z "${ckpt:-}" || ! -f "$ckpt/model.safetensors" ]]; then
+    if [[ -z "${ckpt:-}" ]] || ! has_weights "$ckpt"; then
       echo "EVAL_MISSING dataset=$dataset step=$step ckpt=${ckpt:-unresolved}"
       fail=1
       write_table

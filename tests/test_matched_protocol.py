@@ -4,6 +4,7 @@ import sys
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "experiments"))
@@ -78,15 +79,37 @@ class ProtocolTests(unittest.TestCase):
             folder = Path(tmp)
             for step, pct in ((25, 70), (100, 50)):
                 (folder / f"aime24-avg12-checkpoint-{step}-summary.json").write_text(json.dumps({
-                    "num_problems": 30, "total_solutions": 360, "val_n": 12, "average_at_n_pct": pct}))
+                    "num_problems": 30, "total_solutions": 360, "val_n": 12, "average_at_n_pct": pct,
+                    "average_at_n": pct * 360 // 100, "seed": 1234, "dataset": "aime24",
+                    "enable_thinking": True, "temperature": 1.0, "top_p": .95, "top_k": -1,
+                    "min_p": 0, "presence_penalty": 0, "max_new_tokens": 38912}))
             self.assertEqual(report.score(folder, "aime24", [100], False), 50)
             self.assertEqual(report.score(folder, "aime24", [25, 100], True), 70)
             record = folder / "aime24-avg12-checkpoint-100-summary.json"
             data = json.loads(record.read_text())
-            data["num_problems"] = 2
-            record.write_text(json.dumps(data))
-            with self.assertRaises(ValueError):
-                report.score(folder, "aime24", [100], False)
+            for key, bad in (("num_problems", 2), ("seed", 42), ("average_at_n", 300),
+                             ("temperature", 1.1), ("dataset", "aime25")):
+                record.write_text(json.dumps({**data, key: bad}))
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    report.score(folder, "aime24", [100], False)
+
+    def test_eggroll_eval_uses_saved_directory_names_and_correct_final_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for size in ("1.7b", "4b"):
+                folder = Path(tmp) / size / "eggroll" / "seed-42"
+                names = ["checkpoint-0025", "checkpoint-0050", "checkpoint-0075", "final-model"]
+                for name in names:
+                    (folder / name).mkdir(parents=True)
+                    (folder / name / "config.json").write_text("{}")
+                (folder / "experiment.json").write_text(json.dumps({"command": ["--steps", "100"]}))
+                flags = ["--run-root", tmp, "--size", size, "--method", "eggroll",
+                         "--phase", "eval", "--eval-datasets", "aime24"]
+                with patch.object(run, "execute") as launch:
+                    run.main(flags)
+                    calls = [c.args[0] for c in launch.call_args_list if "--base_model" in c.args[0]]
+                    self.assertEqual([Path(value(c, "--base_model")).name for c in calls], names)
+                    with self.assertRaisesRegex(ValueError, "Training used"):
+                        run.main(flags + ["--steps", "25", "--eval-steps", "25"])
 
     def test_budget_counts_base_once_and_keeps_training_when_reducing_eval(self):
         data = json.loads(cost.DATA.read_text())
@@ -107,6 +130,36 @@ class UnclippedLossTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "opsd_es"))
         import eggroll_opsd_shared_rollout_population_scaled_train as loss
         cls.loss = loss
+
+    def test_boxed_reward_handles_unparseable_exact_and_missing_answers(self):
+        source = ROOT / "eggroll_baseline" / "eggroll_opsd_train_population_scaled.py"
+        spec = importlib.util.spec_from_file_location("baseline_reward", source)
+        reward = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reward)
+        self.assertTrue(reward.grade_answer(r"BG \perp FG", r"BG \perp FG"))
+        self.assertFalse(reward.grade_answer("", ""))
+        self.assertFalse(reward.grade_answer("4", "5"))
+        self.assertTrue(reward.grade_answer("0.5", r"\frac{1}{2}"))
+        self.assertEqual(reward.ground_truth_from_solution(r"Reasoning \boxed{", "66"), "66")
+        self.assertEqual(reward.ground_truth_from_solution(r"Reasoning \boxed{ }", ""), "")
+        self.assertEqual(reward.ground_truth_from_solution(r"Reasoning \boxed{0}", "1"), "0")
+
+    def test_prompt_padding_and_completion_masks_match_teacher_and_student(self):
+        from generation_utils import build_distillation_inputs
+        t = self.torch
+        batch = {"student_prompt_length": 3,
+                 "student_prompts": t.tensor([[1, 0, 0], [1, 2, 3]]),
+                 "teacher_prompts": t.tensor([[4, 5], [6, 0]])}
+        for role in ("student", "teacher"):
+            batch[role + "_prompt_attention_mask"] = batch[role + "_prompts"].ne(0).long()
+        ids = t.tensor([[1, 0, 0, 7, 0, 0], [1, 2, 3, 8, 9, 0]])
+        # A first stop token can have the same ID as padding (row 0).
+        mask = t.tensor([[1, 0, 0, 1, 1, 0], [1, 1, 1, 1, 1, 0]])
+        build_distillation_inputs(batch, ids, mask, 0)
+        self.assertEqual(batch["student_input_ids"][:, 2].tolist(), [1, 3])
+        self.assertEqual(batch["teacher_input_ids"][:, 1].tolist(), [5, 6])
+        self.assertEqual(batch["labels"].tolist(), [[-100]*3+[7, 0, -100], [-100]*3+[8, 9, -100]])
+        t.testing.assert_close(batch["student_attention_mask"][:, 3:], batch["teacher_attention_mask"][:, 2:])
 
     def test_zero_disables_clip_in_all_active_loss_paths(self):
         t = self.torch

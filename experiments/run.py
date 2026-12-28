@@ -101,6 +101,16 @@ def paths(a):
     return model, run
 
 
+def evaluation_checkpoint(a, run, step):
+    """Resolve the trainer's on-disk name. Never relabel a different final model."""
+    direct = a.method == "eggroll" or (a.size == "1.7b" and a.method.startswith("es"))
+    if direct and step == a.steps:
+        return run / "final-model"
+    if a.method == "eggroll":
+        return run / f"checkpoint-{step:04d}"
+    return run / f"checkpoint-{step}"
+
+
 def source_hash():
     digest = hashlib.sha256()
     for folder in ("experiments", "opsd_es", "eggroll_baseline"):
@@ -230,15 +240,21 @@ def main(argv=None):
                 done.write_text(json.dumps({"complete": True}) + "\n")
     if a.node_rank != 0 or a.phase == "train":
         return
+    if not a.dry_run and a.method != "base" and (run / "experiment.json").exists():
+        training = json.loads((run / "experiment.json").read_text())["command"]
+        step_flag = "--steps" if "--steps" in training else "--max_steps"
+        model_flag = "--model" if "--model" in training else "--model_name_or_path"
+        trained_steps = int(training[training.index(step_flag) + 1])
+        if a.steps != trained_steps:
+            raise ValueError(f"Training used --steps {trained_steps}, got {a.steps}. Select checkpoints with --eval-steps.")
+        if a.method == "gradient" and training[training.index(model_flag) + 1] != model:
+            raise ValueError("Evaluation must use the same starting --model as training")
     steps = [None] if a.method == "base" else a.eval_steps
     for step in steps:
-        checkpoint = run / f"checkpoint-{step}"
         base = model
         extra = []
         if a.method != "base":
-            direct = a.method == "eggroll" or (a.size == "1.7b" and a.method in ("es", "es-no-clip"))
-            if direct and step == a.steps:
-                checkpoint = run / "final-model"
+            checkpoint = evaluation_checkpoint(a, run, step)
             if a.method == "gradient":
                 if not a.dry_run and not (checkpoint / "adapter_config.json").exists():
                     raise FileNotFoundError(f"Missing LoRA checkpoint: {checkpoint}")
@@ -266,6 +282,11 @@ def main(argv=None):
             if not a.dry_run and summary.exists():
                 if not eval_config.exists() or json.loads(eval_config.read_text()) != cmd:
                     raise ValueError(f"Evaluation config differs: {summary}; use a new --run-root")
+                if not out.is_file() or not out.stat().st_size:
+                    raise ValueError(f"Missing generation record for {summary}")
+                if a.eval_num_samples is None:
+                    from report import validated_score
+                    validated_score(summary, dataset, a.eval_seed)
                 print(f"Evaluation already complete: {summary}")
                 continue
             if not a.dry_run:

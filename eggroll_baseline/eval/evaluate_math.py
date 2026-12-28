@@ -63,9 +63,15 @@ def grade_answer(predicted: str, ground_truth: str) -> bool:
     Returns:
         True if answers match, False otherwise
     """
-    if predicted is None:
+    if predicted is None or ground_truth is None:
         return False
-
+    predicted, ground_truth = str(predicted).strip(), str(ground_truth).strip()
+    if not predicted or not ground_truth:
+        return False
+    # Math-Verify can return empty parse lists for valid text and LaTeX.
+    # An exact, nonempty answer must still earn the correctness reward.
+    if predicted == ground_truth:
+        return True
     try:
         # Ensure answers are wrapped in $ for latex parsing
         if not "$" in predicted:
@@ -385,6 +391,11 @@ def evaluate_math500(
         outputs = llm.generate(all_prompts, sampling_params, use_tqdm=True)
 
     generation_seconds = time.perf_counter() - generation_started
+    if len(outputs) != len(all_prompts):
+        raise ValueError(f"Expected {len(all_prompts)} evaluation outputs, received {len(outputs)}")
+    for idx, output in enumerate(outputs):
+        if len(output.outputs) != val_n:
+            raise ValueError(f"Problem {idx}: expected {val_n} solutions, received {len(output.outputs)}")
     generated_tokens = sum(len(sample.token_ids) for output in outputs for sample in output.outputs)
 
     # Process results
@@ -405,7 +416,7 @@ def evaluate_math500(
             predicted_answer = extract_boxed_answer(generated_text)
 
             # Check if answer was properly formatted
-            is_formatted = predicted_answer is not None
+            is_formatted = bool(predicted_answer)
 
             # Grade the answer
             is_correct = grade_answer(predicted_answer, gt_answer)
@@ -435,7 +446,7 @@ def evaluate_math500(
             pass_at_n += 1
         total_correct_per_problem += num_correct
         formatted_count += num_formatted
-        total += val_n
+        total += len(output.outputs)
 
         # Store result with all generations
         result = {
@@ -525,6 +536,7 @@ def evaluate_math500(
             "generation_seconds": generation_seconds,
             "generated_tokens": generated_tokens,
             "base_model": base_model_name,
+            "adapter_path": str(lora_request.lora_path) if lora_request is not None else None,
             "dataset": dataset_name,
             "enable_thinking": enable_thinking,
             "temperature": temperature,
@@ -550,19 +562,14 @@ def evaluate_math500(
 
         compact = {key: value for key, value in summary.items() if key != "results"}
         compact_path = output_path.with_name(output_path.stem + "-summary.json")
-        with open(compact_path, "w", encoding="utf-8") as f:
-            json.dump(compact, f, indent=2, ensure_ascii=False)
-        print(f"\nCompact summary saved to: {compact_path}")
-
-        try:
-            with open(output_path, "w", encoding="utf-8") as f:
-                json.dump(summary, f, indent=2, ensure_ascii=False)
-            print(f"Detailed results saved to: {output_file}")
-        except OSError as exc:
-            print(
-                f"Warning: could not write detailed results to {output_file}: {exc}",
-                flush=True,
-            )
+        # The summary is the completion marker. Publish it only after the
+        # complete generation record has been written successfully.
+        for path, data in ((output_path, summary), (compact_path, compact)):
+            pending = path.with_suffix(path.suffix + ".tmp")
+            with pending.open("w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            pending.replace(path)
+            print(f"Saved evaluation to {path}")
 
     return average_at_n_pct, results
 

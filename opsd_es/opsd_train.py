@@ -190,6 +190,8 @@ class CustomScriptArguments(ScriptArguments):
 if __name__ == "__main__":
     parser = TrlParser((CustomScriptArguments, GOLDConfig, ModelConfig))
     script_args, training_args, model_args = parser.parse_args_and_config()
+    if script_args.jsd_token_clip < 0:
+        raise ValueError("--jsd_token_clip must be nonnegative (0 disables clipping)")
 
     ################
     # WandB Run Name & Output Directory

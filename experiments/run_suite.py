@@ -17,6 +17,10 @@ def main():
     p.add_argument("--phase", choices=["train", "eval", "both"], default="both")
     p.add_argument("--skip-base", action="store_true")
     args, shared = p.parse_known_args()
+    if len(set(args.seeds)) != len(args.seeds):
+        p.error("training seeds must be distinct")
+    if len(set(args.sizes)) > 1 and any(x == "--model" or x.startswith("--model=") for x in shared):
+        p.error("Use --model with one --sizes entry so both sizes cannot use the same weights")
     for size in args.sizes:
         if not args.skip_base and args.phase != "train":
             subprocess.run([sys.executable, str(RUN), "--size", size, "--method", "base", "--phase", "eval", *shared], check=True)

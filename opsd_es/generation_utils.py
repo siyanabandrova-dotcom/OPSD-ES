@@ -104,3 +104,24 @@ def trim_token_list_after_stop(token_ids: list[int], stop_token_ids: Iterable[in
         if int(token) in stops:
             return token_ids[: idx + 1]
     return list(token_ids)
+
+
+def build_distillation_inputs(inputs, generated_ids, generated_mask, pad_token_id):
+    """Align the same completion with the last real token of both prompts."""
+    width = inputs["student_prompt_length"]
+    completion = generated_ids[:, width:]
+    mask = generated_mask[:, width:]
+    if completion.shape[1] == 0 or not mask.any(dim=1).all():
+        raise ValueError("Empty on-policy completion cannot be scored")
+    for role in ("student", "teacher"):
+        ids = inputs[f"{role}_prompts"]
+        attention = inputs[f"{role}_prompt_attention_mask"]
+        # The logits at prompt_width - 1 predict the first completion token.
+        # Right padding here would score that token from a padding position.
+        if ids.size(0) > 1:
+            ids, attention = repad_sequences(ids, attention, pad_token_id, "left", ids.shape[1])
+        inputs[f"{role}_input_ids"] = torch.cat([ids, completion], dim=1)
+        inputs[f"{role}_attention_mask"] = torch.cat([attention, mask], dim=1)
+    labels = torch.full_like(inputs["student_input_ids"], -100)
+    labels[:, width:] = completion.masked_fill(~mask.bool(), -100)
+    inputs["labels"] = labels

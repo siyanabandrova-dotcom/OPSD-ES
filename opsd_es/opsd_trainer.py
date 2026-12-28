@@ -73,6 +73,7 @@ from eggroll import (
     wrap_eggroll_linears,
 )
 from generation_utils import (
+    build_distillation_inputs,
     collect_stop_token_ids,
     repad_sequences,
     trim_token_list_after_stop,
@@ -585,8 +586,8 @@ class OPSDTrainer(SFTTrainer):
             # Compute the Generalized Jensen-Shannon Divergence
             jsd = beta * kl_teacher + (1 - beta) * kl_student
 
-        # Per-token clipping: cap each token's divergence value
-        if token_clip is not None:
+        # Clip individual vocabulary contributions before summing, as in ES.
+        if token_clip is not None and token_clip > 0:
             jsd = jsd.clamp(max=token_clip)
 
         # Masking
@@ -623,7 +624,7 @@ class OPSDTrainer(SFTTrainer):
         contrib = F.kl_div(
             student_log_probs, teacher_log_probs, reduction="none", log_target=True
         )
-        if token_clip is not None:
+        if token_clip is not None and token_clip > 0:
             contrib = contrib.clamp(max=token_clip)
         per_token = contrib.sum(dim=-1)
         if labels is None:
@@ -1502,26 +1503,9 @@ class OPSDTrainer(SFTTrainer):
         stop_ids = self._stop_token_ids(pad_token_id, generation_config.eos_token_id)
         completion_ids = [trim_token_list_after_stop(ids, stop_ids) for ids in completion_ids]
 
-        # We need to combine prompt and completion for new_input_ids
-        # Tokenize prompts again to get prompt_ids on the correct device and format
-        # Use prompts_text_for_vllm (without special tokens) for tokenization since vLLM expects clean text
-        # Ensure add_special_tokens=False as vLLM typically handles prompts as raw text
-        # Calculate max_length for prompts, ensuring it's positive
-        prompt_max_length = (
-            max(1, self.args.max_length - max_completion_length) if self.args.max_length else None
-        )
-        prompt_tokenized = self.processing_class(
-            prompts_text_for_vllm,
-            return_tensors="pt",
-            padding="longest",
-            truncation=True if prompt_max_length else False,
-            max_length=prompt_max_length,
-            add_special_tokens=False,
-        ).to(device)
-        prompt_ids = prompt_tokenized.input_ids
-
-        completion_ids_tensors = [torch.tensor(ids, device=device) for ids in completion_ids]
-        # Manually pad/truncate completions to max_completion_length length before using pad function
+        # Re-tokenizing decoded prompts may change their length and shift labels.
+        prompt_ids = inputs["student_prompts"]
+        completion_ids_tensors = [torch.tensor(ids, device=device, dtype=torch.long) for ids in completion_ids]
         padded_completion_ids_list = []
         for completion_tensor in completion_ids_tensors:
             if len(completion_tensor) > max_completion_length:
@@ -1919,39 +1903,9 @@ class OPSDTrainer(SFTTrainer):
                     completion_ids, skip_special_tokens=False
                 )
 
-        # Get batch-level student prompt length
-        student_prompt_len = inputs["student_prompt_length"]
-
-        # Extract generation part (same slice for all examples since prompts are padded)
-        generation_ids = generated_ids[:, student_prompt_len:]
-
-        # Construct student full sequence: [student_prompt][generation]
-        inputs["student_input_ids"] = generated_ids
-        inputs["student_attention_mask"] = generated_attention_mask
-
-        # Construct teacher full sequence: [teacher_prompt][generation]
-        teacher_prompts = inputs["teacher_prompts"]
-        teacher_full_ids = torch.cat([teacher_prompts, generation_ids], dim=1)
-
-        # Create attention mask for teacher
-        teacher_attention_mask = torch.ones_like(teacher_full_ids)
-        if self.processing_class.pad_token_id is not None:
-            teacher_attention_mask[teacher_full_ids == self.processing_class.pad_token_id] = 0
-
-        inputs["teacher_input_ids"] = teacher_full_ids
-        inputs["teacher_attention_mask"] = teacher_attention_mask
-
-        # Create labels for generation tokens
-        # Mask prompt tokens (use per-example lengths for accurate masking)
-        labels = generated_ids.clone()
-        for i in range(labels.shape[0]):
-            actual_prompt_len = inputs["student_prompt_lengths_per_example"][i].item()
-            labels[i, :actual_prompt_len] = -100  # Mask actual prompt
-
-        if self.processing_class.pad_token_id is not None:
-            labels[labels == self.processing_class.pad_token_id] = -100
-
-        inputs["labels"] = labels
+        build_distillation_inputs(
+            inputs, generated_ids, generated_attention_mask, self.processing_class.pad_token_id
+        )
 
         # Log prompt and completion texts
         self._textual_logs["prompt"].extend(gather_object(prompt_texts))
@@ -1993,7 +1947,9 @@ class OPSDTrainer(SFTTrainer):
 
         loss_scalar = float(loss.detach())
         ga = max(1, int(self.args.gradient_accumulation_steps))
-        step_equiv = 1.0 / ga
+        # ES returns once for the entire accumulated population. Gradient
+        # training returns a scaled loss for each individual microbatch.
+        step_equiv = 1.0 if self.use_es else 1.0 / ga
 
         if on_policy:
             self._on_policy_loss_total += loss_scalar
@@ -2010,6 +1966,8 @@ class OPSDTrainer(SFTTrainer):
         }  # average the metrics
 
         if mode == "train":
+            if self.use_es:
+                logs["es_lr_scale"] = self.es_lr_scale
             device = self.accelerator.device if hasattr(self.accelerator, "device") else torch.device("cpu")
             # Track on/off-policy loss statistics
             vec = torch.tensor(

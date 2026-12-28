@@ -24,6 +24,10 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 
 mkdir -p "$PERSIST_RUN" "$LOCAL_RUN"
 
+has_weights() {
+  [[ -f "$1/model.safetensors" || -f "$1/model.safetensors.index.json" ]]
+}
+
 wait_gpus_free() {
   local i n
   for i in $(seq 1 45); do
@@ -112,9 +116,9 @@ for step in $EVAL_STEPS; do
   step4="$(printf '%04d' "$step")"
   ckpt="$LOCAL_RUN/checkpoint-${step4}"
   # persist copies used the 4-digit names; scratch does too
-  if [[ ! -f "$ckpt/model.safetensors" ]]; then
+  if ! has_weights "$ckpt"; then
     alt="$LOCAL_RUN/checkpoint-${step}"
-    if [[ -f "$alt/model.safetensors" ]]; then
+    if has_weights "$alt"; then
       ckpt="$alt"
     fi
   fi
@@ -126,7 +130,7 @@ for step in $EVAL_STEPS; do
     echo "EVAL_SKIP step=$step already have $summary"
     continue
   fi
-  if [[ ! -f "$ckpt/model.safetensors" ]]; then
+  if ! has_weights "$ckpt"; then
     echo "EVAL_MISSING step=$step dir=$ckpt"
     fail=1
     continue
