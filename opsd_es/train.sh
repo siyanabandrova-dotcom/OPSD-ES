@@ -8,6 +8,9 @@
 #   evaluate_math.py, thinking on, val_n=12, temp 1.0, top_p 0.95,
 #   top_k -1, max_new_tokens 38912, TP=8, gpu_memory_utilization 0.75.
 set -uo pipefail
+SEED="${SEED:-42}"
+export NPROC="${NPROC:-8}"
+TOKEN_CLIP="${TOKEN_CLIP:-0.05}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$ROOT/.." && pwd)"
@@ -15,7 +18,7 @@ SRC="${SRC:-$ROOT}"
 VENV="${VENV:-$REPO/.venv}"
 EVAL_VENV="${EVAL_VENV:-$VENV}"
 MODEL="${MODEL:-Qwen/Qwen3-1.7B}"
-RUN_NAME="${RUN_NAME:-opsd-es-pairs512-$(date +%Y%m%d-%H%M%S)}"
+RUN_NAME="${RUN_NAME:-opsd-es-pairs512-seed${SEED}-$(date +%Y%m%d-%H%M%S)}"
 LOCAL_RUN="${LOCAL_RUN:-$ROOT/runs/${RUN_NAME}}"
 PERSIST_RUN="${PERSIST_RUN:-$LOCAL_RUN}"
 HOST="$(hostname -s)"
@@ -35,22 +38,24 @@ date -Is > "$PERSIST_RUN/pipeline-start.txt"
   echo "VENV=$VENV"
   echo "EVAL_VENV=$EVAL_VENV"
   echo "MODEL=$MODEL"
+  echo "SEED=$SEED"
+  echo "TOKEN_CLIP=$TOKEN_CLIP"
   echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
   echo "LOCAL_RUN=$LOCAL_RUN"
   echo "PERSIST_RUN=$PERSIST_RUN"
   echo "PAIRS=512"
-  echo "TOKEN_CLIP=0.05"
   echo "SCORE_STD=population_wide"
   echo "CHECKPOINT_EVERY=25"
 } > "$PERSIST_RUN/allocation.txt"
 cp -a "$SRC/eggroll_opsd_train_population_scaled.py" "$PERSIST_RUN/"
+cp -a "$SRC/generation_utils.py" "$PERSIST_RUN/"
 cp -a "$SRC/eggroll_opsd_shared_rollout_population_scaled_train.py" "$PERSIST_RUN/"
 cp -a "$0" "$PERSIST_RUN/train.sh"
 
 echo "PIPELINE_START host=$HOST gpus=$CUDA_VISIBLE_DEVICES run=$RUN_NAME at=$(date -Is)"
 
 cd "$SRC"
-"$VENV/bin/torchrun" --standalone --nproc_per_node=8 \
+"$VENV/bin/torchrun" --standalone --nproc_per_node="$NPROC" \
   "$SRC/eggroll_opsd_shared_rollout_population_scaled_train.py" \
   --model "$MODEL" \
   --output-dir "$LOCAL_RUN" \
@@ -63,14 +68,14 @@ cd "$SRC"
   --sigma 0.001 \
   --learning-rate 0.2 \
   --noise-rank 1 \
-  --seed 42 \
+  --seed "$SEED" \
   --max-completion-length 1024 \
   --max-prompt-length 18976 \
   --temperature 1.1 \
   --top-p 0.95 \
   --top-k 20 \
   --kl-temperature 1.1 \
-  --token-clip 0.05 \
+  --token-clip "$TOKEN_CLIP" \
   --checkpoint-every 25
 train_rc=$?
 echo "TRAIN_EXIT rc=$train_rc at=$(date -Is)"

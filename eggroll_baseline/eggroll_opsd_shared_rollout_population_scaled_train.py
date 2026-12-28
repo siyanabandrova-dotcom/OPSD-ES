@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
 """Vanilla EGGROLL with boxed-correctness fitness on the OPSD OpenThoughts split.
 
-Each step keeps the same 32 OpenThoughts prompts as OPSD EGGROLL.  Members are
-tiled like HyperscaleES: generations_per_prompt=8, so each mirrored perturbation
-rolls out exactly one prompt (4 antithetic pairs share a prompt).  Fitness is 1
-if the boxed answer matches the ground-truth boxed answer from `solution`.
-EGGROLL centers within those 8 members and divides by the population-wide
-raw-score standard deviation.  The update uses N=256 with one measurement per
-member, so pair coefficients are not averaged over 32 prompts.
+The matched protocol splits 1024 members across 32 tasks. Each task gets
+32 separate rollouts from 16 antithetic pairs. Reward is boxed correctness.
+The update centers each prompt group and uses the global raw-score standard
+deviation. Training uses non-thinking mode and a 1024-token completion cap.
 
-Generation uses Qwen non-thinking mode (``enable_thinking=False``) with a
-4096-token cap, and the same tensorized layout as Direct EGGROLL-OPSD: a wave of
-``tensorized_members_per_wave_per_gpu`` members times
-``tensorized_prompt_microbatch_size`` prompts, left-padded to the longest
+Each generation wave is left-padded to the longest
 prompt in the wave, with per-row low-rank noise from
 ``tensorized_member_perturbations``.
 """
@@ -160,7 +154,7 @@ def divergence_from_logits(
             log_target=True,
         )
         true_total += pointwise.float().sum()
-        clipped_total += pointwise.clamp(max=token_clip).float().sum()
+        clipped_total += (pointwise.clamp(max=token_clip) if token_clip > 0 else pointwise).float().sum()
         del student_log_probs, teacher_log_probs, pointwise
     denominator = max(token_count, 1)
     return (
@@ -201,7 +195,7 @@ def divergence_from_cpu_teacher_cache(
             log_target=True,
         )
         true_total += pointwise.float().sum()
-        clipped_total += pointwise.clamp(max=token_clip).float().sum()
+        clipped_total += (pointwise.clamp(max=token_clip) if token_clip > 0 else pointwise).float().sum()
         del student_log_probs, teacher_chunk, pointwise
     denominator = max(token_count, 1)
     return (
@@ -348,7 +342,7 @@ def tensorized_divergence_from_cpu_teacher_cache(
             log_target=True,
         )
         true_total += pointwise.float().sum(dim=(1, 2))
-        clipped_total += pointwise.clamp(max=token_clip).float().sum(dim=(1, 2))
+        clipped_total += (pointwise.clamp(max=token_clip) if token_clip > 0 else pointwise).float().sum(dim=(1, 2))
         del student_log_probs, teacher_chunk, pointwise
     denominator = max(token_count, 1)
     return clipped_total / denominator, true_total / denominator
@@ -526,7 +520,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=0.2)
     parser.add_argument("--noise-rank", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-completion-length", type=int, default=2048)
+    parser.add_argument("--attn-implementation", default="flash_attention_2", choices=["flash_attention_2", "sdpa"])
+    parser.add_argument("--max-completion-length", type=int, default=1024)
     parser.add_argument("--max-prompt-length", type=int, default=18976)
     parser.add_argument("--temperature", type=float, default=1.1)
     parser.add_argument("--top-p", type=float, default=0.95)
@@ -606,6 +601,7 @@ def main() -> None:
         raise ValueError("start-step > 0 requires --resume-from")
     pairs_per_prompt = members_per_prompt // 2
     generate_batch_size = wave_members * args.tensorized_prompt_microbatch_size
+    waves_per_gpu = local_population_members // generate_batch_size
     population_estimator_scale = args.learning_rate / math.sqrt(population_members)
 
     torch.cuda.set_device(local_rank)
@@ -636,10 +632,7 @@ def main() -> None:
                     "population_estimator_scale": population_estimator_scale,
                     "fitness_prompt_reduction": "center_within_prompt_group",
                     "generate_batch_size": generate_batch_size,
-            "population_waves_per_gpu": (
-                (local_prompt_count // args.tensorized_prompt_microbatch_size)
-                * (members_per_prompt // wave_members)
-            ),
+                    "population_waves_per_gpu": waves_per_gpu,
                     "teacher_cache": "none",
                 },
                 indent=2,
@@ -657,7 +650,7 @@ def main() -> None:
 
     model_kwargs = dict(
         torch_dtype=torch.bfloat16,
-        attn_implementation="flash_attention_2",
+        attn_implementation=args.attn_implementation,
         trust_remote_code=True,
         low_cpu_mem_usage=True,
     )
@@ -671,6 +664,11 @@ def main() -> None:
     masters = [wrapper.base.weight.detach().float().clone() for _, wrapper in selected]
 
     dataset = load_dataset("siyanzhao/Openthoughts_math_30k_opsd", split="train")
+    if dist.get_rank() == 0:
+        (output_dir / "dataset.json").write_text(json.dumps({
+            "id": "siyanzhao/Openthoughts_math_30k_opsd", "split": "train",
+            "rows": len(dataset), "fingerprint": dataset._fingerprint,
+        }, indent=2) + "\n")
     order = list(range(len(dataset)))
     random.Random(args.seed).shuffle(order)
     if args.smoke:
@@ -713,7 +711,7 @@ def main() -> None:
             for text in prompt_texts
         ]
         ground_truths = [
-            ground_truth_from_solution(feature["solution"]) for feature in features
+            ground_truth_from_solution(feature["solution"], feature.get("Answer")) for feature in features
         ]
 
         pairs_per_gpu = args.pairs // world_size
@@ -814,6 +812,9 @@ def main() -> None:
                 )
                 del completions, input_ids, attention_mask, wave_sequences
 
+        torch.cuda.synchronize()
+        rollout_seconds = time.time() - step_start
+        update_start = time.time()
         member_rollouts += population_members
         local_values = torch.stack(
             (local_rewards, local_formatted, local_lengths), dim=-1
@@ -821,7 +822,7 @@ def main() -> None:
         gathered_values = [torch.zeros_like(local_values) for _ in range(world_size)]
         dist.all_gather(gathered_values, local_values)
         # Rank-major flattening preserves [pair0+, pair0-, pair1+, pair1-, ...],
-        # which is also [prompt0's 8 members, prompt1's 8 members, ...].
+        # which is also [prompt0's members, prompt1's members, ...].
         values = torch.stack(gathered_values).reshape(population_members, 3).cpu()
         raw_scores = values[:, 0].view(args.prompt_groups, members_per_prompt).to(device)
         formatted_scores = values[:, 1].view(args.prompt_groups, members_per_prompt)
@@ -861,9 +862,8 @@ def main() -> None:
             "tensorized_members_per_gpu": args.tensorized_members_per_wave_per_gpu,
             "tensorized_prompt_microbatch_size": args.tensorized_prompt_microbatch_size,
             "generate_batch_size": generate_batch_size,
-            "population_waves_per_gpu": (
-                local_prompt_count // args.tensorized_prompt_microbatch_size
-            ),
+            "population_waves_per_gpu": waves_per_gpu,
+            "prompts_without_target": sum(not target for target in ground_truths),
             "reward_mean": float(raw_scores.mean().item()),
             "reward_std": float(raw_scores.std(unbiased=False).item()),
             "formatted_rate": float(formatted_scores.mean().item()),
@@ -879,6 +879,9 @@ def main() -> None:
             "relative_update_norm": update_norm / max(center_norm, 1e-12),
             "center_sync_error": sync_error,
             "step_seconds": step_seconds,
+            "rollout_seconds": rollout_seconds,
+            "update_seconds": time.time() - update_start,
+            "peak_gpu_memory_bytes": torch.cuda.max_memory_allocated(),
             "elapsed_seconds": time.time() - run_start,
         }
         if rank == 0:

@@ -2,6 +2,7 @@ import torch
 import argparse
 import json
 import re
+import time
 from pathlib import Path
 from datasets import load_dataset
 from vllm import LLM, SamplingParams
@@ -62,9 +63,15 @@ def grade_answer(predicted: str, ground_truth: str) -> bool:
     Returns:
         True if answers match, False otherwise
     """
-    if predicted is None:
+    if predicted is None or ground_truth is None:
         return False
-
+    predicted, ground_truth = str(predicted).strip(), str(ground_truth).strip()
+    if not predicted or not ground_truth:
+        return False
+    # Math-Verify can return empty parse lists for valid text and LaTeX.
+    # An exact, nonempty answer must still earn the correctness reward.
+    if predicted == ground_truth:
+        return True
     try:
         # Ensure answers are wrapped in $ for latex parsing
         if not "$" in predicted:
@@ -145,9 +152,7 @@ def load_vllm_model(
             llm_config["max_loras"] = 1
             llm_config["max_cpu_loras"] = 1
         else:
-            print(f"Warning: No LoRA weights found at {lora_adapter_path}")
-            print("Continuing with base model only...")
-            lora_adapter_path = None
+            raise FileNotFoundError(f"No LoRA weights found at {lora_adapter_path}")
 
     llm = LLM(**llm_config)
 
@@ -183,6 +188,7 @@ def evaluate_math500(
     base_model_name: str = None,
     enable_thinking: bool = True,
     val_n: int = 1,
+    seed: int = 1234,
 ):
     """
     Evaluate model on MATH500 or other datasets using Qwen3 thinking mode with best practices.
@@ -283,6 +289,7 @@ def evaluate_math500(
         min_p=min_p,
         max_tokens=max_new_tokens,
         presence_penalty=presence_penalty,
+        seed=seed,
         n=val_n,  # Generate val_n solutions per prompt
     )
 
@@ -322,7 +329,7 @@ def evaluate_math500(
         elif dataset_name.lower() == "aime25":
             problem = example["problem"]
             gt_answer = str(example["answer"])
-            question_id = example.get("problem_idx", None)
+            question_id = example.get("problem_idx", example.get("id"))
         elif dataset_name.lower() == "hmmt25":
             problem = example["problem"]
             gt_answer = str(example["answer"])
@@ -377,10 +384,24 @@ def evaluate_math500(
     print("=" * 70 + "\n")
 
     # Generate outputs
+    generation_started = time.perf_counter()
     if lora_request is not None:
         outputs = llm.generate(all_prompts, sampling_params, lora_request=lora_request, use_tqdm=True)
     else:
         outputs = llm.generate(all_prompts, sampling_params, use_tqdm=True)
+
+    generation_seconds = time.perf_counter() - generation_started
+    if len(outputs) != len(all_prompts):
+        raise ValueError(f"Expected {len(all_prompts)} evaluation outputs, received {len(outputs)}")
+    for idx, output in enumerate(outputs):
+        if len(output.outputs) != val_n:
+            raise ValueError(f"Problem {idx}: expected {val_n} solutions, received {len(output.outputs)}")
+        if sorted(sample.index for sample in output.outputs) != list(range(val_n)):
+            raise ValueError(f"Missing or duplicated sample index for problem {idx}")
+        for sample in output.outputs:
+            if sample.finish_reason not in ("stop", "length") or not len(sample.token_ids):
+                raise ValueError(f"Unfinished generation for problem {idx}, sample {sample.index}")
+    generated_tokens = sum(len(sample.token_ids) for output in outputs for sample in output.outputs)
 
     # Process results
     print("\nProcessing results...")
@@ -400,7 +421,7 @@ def evaluate_math500(
             predicted_answer = extract_boxed_answer(generated_text)
 
             # Check if answer was properly formatted
-            is_formatted = predicted_answer is not None
+            is_formatted = bool(predicted_answer)
 
             # Grade the answer
             is_correct = grade_answer(predicted_answer, gt_answer)
@@ -430,7 +451,7 @@ def evaluate_math500(
             pass_at_n += 1
         total_correct_per_problem += num_correct
         formatted_count += num_formatted
-        total += val_n
+        total += len(output.outputs)
 
         # Store result with all generations
         result = {
@@ -438,6 +459,7 @@ def evaluate_math500(
             "problem": problem,
             "ground_truth": gt_answer,
             "val_n": val_n,
+            "seed": seed,
             "generations": [
                 {"predicted_answer": pred, "full_generation": gen, "correct": corr, "formatted": fmt}
                 for pred, gen, corr, fmt in zip(
@@ -516,7 +538,10 @@ def evaluate_math500(
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         summary = {
+            "generation_seconds": generation_seconds,
+            "generated_tokens": generated_tokens,
             "base_model": base_model_name,
+            "adapter_path": str(lora_request.lora_path) if lora_request is not None else None,
             "dataset": dataset_name,
             "enable_thinking": enable_thinking,
             "temperature": temperature,
@@ -526,6 +551,7 @@ def evaluate_math500(
             "presence_penalty": presence_penalty,
             "max_new_tokens": max_new_tokens,
             "val_n": val_n,
+            "seed": seed,
             "num_problems": num_problems,
             "total_solutions": total,
             "pass_at_n": pass_at_n,
@@ -541,19 +567,16 @@ def evaluate_math500(
 
         compact = {key: value for key, value in summary.items() if key != "results"}
         compact_path = output_path.with_name(output_path.stem + "-summary.json")
-        with open(compact_path, "w", encoding="utf-8") as f:
-            json.dump(compact, f, indent=2, ensure_ascii=False)
-        print(f"\nCompact summary saved to: {compact_path}")
-
-        try:
-            with open(output_path, "w", encoding="utf-8") as f:
-                json.dump(summary, f, indent=2, ensure_ascii=False)
-            print(f"Detailed results saved to: {output_file}")
-        except OSError as exc:
-            print(
-                f"Warning: could not write detailed results to {output_file}: {exc}",
-                flush=True,
-            )
+        # The summary is the completion marker. Publish it only after the
+        # complete generation record has been written successfully.
+        for path, data in ((output_path, summary), (compact_path, compact)):
+            if path == compact_path:
+                compact["record_bytes"] = output_path.stat().st_size
+            pending = path.with_suffix(path.suffix + ".tmp")
+            with pending.open("w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            pending.replace(path)
+            print(f"Saved evaluation to {path}")
 
     return average_at_n_pct, results
 
@@ -644,6 +667,7 @@ def main():
         "--val_n", type=int, default=6, help="Number of solutions to sample per problem (default: 6)"
     )
 
+    parser.add_argument("--seed", type=int, default=1234, help="Evaluation sampling seed")
     args = parser.parse_args()
 
     # Validate checkpoint directory exists if provided
@@ -722,28 +746,11 @@ def main():
         enable_thinking=args.enable_thinking,
     )
 
-    # Setup LoRA request if checkpoint is provided
+    # A missing adapter must never silently turn a trained evaluation into a base evaluation.
     lora_request = None
     if args.checkpoint_dir is not None:
-        try:
-            from vllm.lora.request import LoRARequest
-
-            # Verify LoRA weights exist
-            adapter_safetensors = Path(args.checkpoint_dir) / "adapter_model.safetensors"
-            adapter_bin = Path(args.checkpoint_dir) / "adapter_model.bin"
-
-            if adapter_safetensors.exists() or adapter_bin.exists():
-                lora_request = LoRARequest("checkpoint_lora", 1, args.checkpoint_dir)
-                print(f"✓ Successfully created LoRA request for: {args.checkpoint_dir}")
-            else:
-                print(f"Warning: No LoRA adapter weights found at {args.checkpoint_dir}")
-                print("Expected 'adapter_model.safetensors' or 'adapter_model.bin'")
-                print("Continuing with base model only...")
-        except ImportError:
-            print("Warning: Could not import LoRARequest. Running without LoRA.")
-        except Exception as e:
-            print(f"Warning: Could not create LoRA request: {e}")
-            print("Continuing without LoRA.")
+        from vllm.lora.request import LoRARequest
+        lora_request = LoRARequest("checkpoint_lora", 1, args.checkpoint_dir)
 
     # Run evaluation
     average_at_n_pct, results = evaluate_math500(
@@ -762,6 +769,7 @@ def main():
         base_model_name=args.base_model,
         enable_thinking=args.enable_thinking,
         val_n=args.val_n,
+        seed=args.seed,
     )
 
     print("\n" + "=" * 70)

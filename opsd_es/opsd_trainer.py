@@ -14,6 +14,7 @@
 
 import copy
 import os
+import time
 import random
 import textwrap
 import warnings
@@ -72,7 +73,10 @@ from eggroll import (
     wrap_eggroll_linears,
 )
 from generation_utils import (
+    build_distillation_inputs,
     collect_stop_token_ids,
+    completion_logits,
+    rollout_eos_ids,
     repad_sequences,
     trim_token_list_after_stop,
     truncate_after_stop,
@@ -370,11 +374,7 @@ class OPSDTrainer(SFTTrainer):
             pad_token_id=self.processing_class.pad_token_id,
             use_cache=True,
         )
-        if (
-            hasattr(self.model.generation_config, "eos_token_id")
-            and self.model.generation_config.eos_token_id is not None
-        ):
-            self.generation_config.eos_token_id = self.model.generation_config.eos_token_id
+        self.generation_config.eos_token_id = rollout_eos_ids(self.model, self.processing_class) or None
 
         # Generation config for reasoning phase (when reason_first=True)
         max_reasoning_length = getattr(args, "max_reasoning_length", 4096)
@@ -584,8 +584,8 @@ class OPSDTrainer(SFTTrainer):
             # Compute the Generalized Jensen-Shannon Divergence
             jsd = beta * kl_teacher + (1 - beta) * kl_student
 
-        # Per-token clipping: cap each token's divergence value
-        if token_clip is not None:
+        # Clip individual vocabulary contributions before summing, as in ES.
+        if token_clip is not None and token_clip > 0:
             jsd = jsd.clamp(max=token_clip)
 
         # Masking
@@ -622,7 +622,7 @@ class OPSDTrainer(SFTTrainer):
         contrib = F.kl_div(
             student_log_probs, teacher_log_probs, reduction="none", log_target=True
         )
-        if token_clip is not None:
+        if token_clip is not None and token_clip > 0:
             contrib = contrib.clamp(max=token_clip)
         per_token = contrib.sum(dim=-1)
         if labels is None:
@@ -635,9 +635,6 @@ class OPSDTrainer(SFTTrainer):
         weights = mask.to(dtype=per_token.dtype)
         denom = weights.sum(dim=-1).clamp_min(1.0)
         return (per_token * weights).sum(dim=-1) / denom
-
-    def _completion_window_logits(self, logits, prompt_len: int):
-        return logits[:, prompt_len - 1 : -1, :]
 
     def _sync_teacher_device(self, device) -> None:
         if self.teacher_model is None:
@@ -736,15 +733,10 @@ class OPSDTrainer(SFTTrainer):
 
     def _es_teacher_log_probs(self, inputs) -> torch.Tensor:
         """Teacher log-probs on the completion window; reused for all members."""
-        teacher_out = self.teacher_model(
-            input_ids=inputs["teacher_input_ids"],
-            attention_mask=inputs["teacher_attention_mask"],
-            use_cache=False,
-        )
-        teacher_logits = self._completion_window_logits(
-            teacher_out.logits, inputs["teacher_prompt_length"]
+        teacher_logits = completion_logits(
+            self.teacher_model, inputs["teacher_input_ids"], inputs["teacher_attention_mask"],
+            inputs["teacher_prompt_length"],
         ).contiguous()
-        del teacher_out
         teacher_log_probs = F.log_softmax(teacher_logits / self.temperature, dim=-1)
         del teacher_logits
         return teacher_log_probs
@@ -764,7 +756,7 @@ class OPSDTrainer(SFTTrainer):
     def _build_es_microbatches(
         self, examples: list[dict[str, list[int]]], device
     ) -> list[tuple[dict[str, Any], torch.Tensor]]:
-        """Cache teacher log-probs in groups of 4; scoring sees groups of 2 from that cache."""
+        """Cache teacher log-probs in CPU memory and score prompt microbatches."""
         micros = []
         teacher_micro = max(1, int(self.es_teacher_microbatch))
         prompt_micro = max(1, int(self.es_prompt_microbatch))
@@ -850,7 +842,12 @@ class OPSDTrainer(SFTTrainer):
                     )
                 examples = examples[:n_keep]
             n_prompts = len(examples)
+            torch.cuda.synchronize()
+            teacher_started = time.perf_counter()
             micros = self._build_es_microbatches(examples, device)
+            torch.cuda.synchronize()
+            teacher_seconds = time.perf_counter() - teacher_started
+            scoring_started = time.perf_counter()
             # Teacher log-probs are already on CPU. The frozen copy is idle for the member loop.
             if self.teacher_model is not None:
                 self.teacher_model.to("cpu")
@@ -872,15 +869,10 @@ class OPSDTrainer(SFTTrainer):
                     # One member per forward. A wave of K copies does not fit in 40GB on 4B.
                     for member_i, noise in enumerate(chunk):
                         self.eggroll.activate(noise)
-                        pert_out = unwrapped(
-                            input_ids=packed["student_input_ids"],
-                            attention_mask=packed["student_attention_mask"],
-                            use_cache=False,
-                        )
-                        pert_logits = self._completion_window_logits(
-                            pert_out.logits, student_prompt_len
+                        pert_logits = completion_logits(
+                            unwrapped, packed["student_input_ids"], packed["student_attention_mask"],
+                            student_prompt_len,
                         ).contiguous()
-                        del pert_out
                         kl_row = self.kl_per_sequence(
                             pert_logits,
                             labels=labels,
@@ -896,11 +888,24 @@ class OPSDTrainer(SFTTrainer):
                 self.eggroll.clear()
             del micros
 
+            torch.cuda.synchronize()
+            scoring_seconds = time.perf_counter() - scoring_started
+            update_started = time.perf_counter()
             kl_global = self._gather_sharded_member_scores(local_kl, pair_start, pair_end, n_pairs)
             raw_fitness = -kl_global
             hat_w = convert_prompt_centered_fitnesses(raw_fitness)
             self.eggroll.apply_antithetic_update(hat_w, epoch)
             self._assert_center_fingerprint(device)
+            torch.cuda.synchronize()
+            if self.accelerator.is_main_process:
+                import json
+                from pathlib import Path
+                path = Path(self.args.output_dir)
+                path.mkdir(parents=True, exist_ok=True)
+                with (path / "es-phase-timings.jsonl").open("a") as f:
+                    f.write(json.dumps({"step": epoch + 1, "prompts": n_prompts, "population": pop,
+                        "teacher_seconds": teacher_seconds, "scoring_seconds": scoring_seconds,
+                        "update_seconds": time.perf_counter() - update_started}) + "\n")
             if self.use_vllm:
                 self._move_model_to_vllm()
                 self._last_vllm_sync_step = int(self.state.global_step)
@@ -1087,13 +1092,9 @@ class OPSDTrainer(SFTTrainer):
         shifted_labels = inputs["labels"][:, student_prompt_len:]
 
         # === STUDENT FORWARD - Extract log-probs immediately ===
-        outputs_student = model(
-            input_ids=inputs["student_input_ids"],
-            attention_mask=inputs["student_attention_mask"],
+        student_logits = completion_logits(
+            model, inputs["student_input_ids"], inputs["student_attention_mask"], student_prompt_len
         )
-
-        # Extract only what we need and convert to log-probs immediately
-        student_logits = outputs_student.logits[:, student_prompt_len - 1 : -1, :]
 
         if self.use_thinking_machines_loss:
             # For reverse KL, we only need log-probs of sampled tokens
@@ -1116,7 +1117,6 @@ class OPSDTrainer(SFTTrainer):
 
             minimal_output = MinimalOutput()
 
-        del outputs_student
         empty_cache()
 
         # === TEACHER FORWARD - Extract log-probs immediately ===
@@ -1126,18 +1126,17 @@ class OPSDTrainer(SFTTrainer):
         #   default (dynamic)→ no-op, use current student weights
         if self.use_ema_teacher:
             adapter_context = self._ema_teacher_context(model)
-        elif self.fixed_teacher and is_peft_model(model):
+        elif self.fixed_teacher:
+            if not is_peft_model(model):
+                raise RuntimeError("Fixed teacher requires a PEFT model with disabled adapters")
             adapter_context = self.accelerator.unwrap_model(model).disable_adapter()
         else:
             adapter_context = nullcontext()
 
         with torch.no_grad(), adapter_context:
-            outputs_teacher = model(
-                input_ids=inputs["teacher_input_ids"],
-                attention_mask=inputs["teacher_attention_mask"],
+            teacher_logits = completion_logits(
+                model, inputs["teacher_input_ids"], inputs["teacher_attention_mask"], teacher_prompt_len
             )
-
-            teacher_logits = outputs_teacher.logits[:, teacher_prompt_len - 1 : -1, :]
 
             if self.use_thinking_machines_loss:
                 teacher_log_probs = F.log_softmax(teacher_logits / self.temperature, dim=-1)
@@ -1149,7 +1148,6 @@ class OPSDTrainer(SFTTrainer):
                 teacher_logits_for_loss = teacher_logits
                 del teacher_logits
 
-            del outputs_teacher
             empty_cache()
 
         # === COMPUTE LOSS with only small tensors ===
@@ -1483,26 +1481,9 @@ class OPSDTrainer(SFTTrainer):
         stop_ids = self._stop_token_ids(pad_token_id, generation_config.eos_token_id)
         completion_ids = [trim_token_list_after_stop(ids, stop_ids) for ids in completion_ids]
 
-        # We need to combine prompt and completion for new_input_ids
-        # Tokenize prompts again to get prompt_ids on the correct device and format
-        # Use prompts_text_for_vllm (without special tokens) for tokenization since vLLM expects clean text
-        # Ensure add_special_tokens=False as vLLM typically handles prompts as raw text
-        # Calculate max_length for prompts, ensuring it's positive
-        prompt_max_length = (
-            max(1, self.args.max_length - max_completion_length) if self.args.max_length else None
-        )
-        prompt_tokenized = self.processing_class(
-            prompts_text_for_vllm,
-            return_tensors="pt",
-            padding="longest",
-            truncation=True if prompt_max_length else False,
-            max_length=prompt_max_length,
-            add_special_tokens=False,
-        ).to(device)
-        prompt_ids = prompt_tokenized.input_ids
-
-        completion_ids_tensors = [torch.tensor(ids, device=device) for ids in completion_ids]
-        # Manually pad/truncate completions to max_completion_length length before using pad function
+        # Re-tokenizing decoded prompts may change their length and shift labels.
+        prompt_ids = inputs["student_prompts"]
+        completion_ids_tensors = [torch.tensor(ids, device=device, dtype=torch.long) for ids in completion_ids]
         padded_completion_ids_list = []
         for completion_tensor in completion_ids_tensors:
             if len(completion_tensor) > max_completion_length:
@@ -1900,49 +1881,24 @@ class OPSDTrainer(SFTTrainer):
                     completion_ids, skip_special_tokens=False
                 )
 
-        # Get batch-level student prompt length
-        student_prompt_len = inputs["student_prompt_length"]
-
-        # Extract generation part (same slice for all examples since prompts are padded)
-        generation_ids = generated_ids[:, student_prompt_len:]
-
-        # Construct student full sequence: [student_prompt][generation]
-        inputs["student_input_ids"] = generated_ids
-        inputs["student_attention_mask"] = generated_attention_mask
-
-        # Construct teacher full sequence: [teacher_prompt][generation]
-        teacher_prompts = inputs["teacher_prompts"]
-        teacher_full_ids = torch.cat([teacher_prompts, generation_ids], dim=1)
-
-        # Create attention mask for teacher
-        teacher_attention_mask = torch.ones_like(teacher_full_ids)
-        if self.processing_class.pad_token_id is not None:
-            teacher_attention_mask[teacher_full_ids == self.processing_class.pad_token_id] = 0
-
-        inputs["teacher_input_ids"] = teacher_full_ids
-        inputs["teacher_attention_mask"] = teacher_attention_mask
-
-        # Create labels for generation tokens
-        # Mask prompt tokens (use per-example lengths for accurate masking)
-        labels = generated_ids.clone()
-        for i in range(labels.shape[0]):
-            actual_prompt_len = inputs["student_prompt_lengths_per_example"][i].item()
-            labels[i, :actual_prompt_len] = -100  # Mask actual prompt
-
-        if self.processing_class.pad_token_id is not None:
-            labels[labels == self.processing_class.pad_token_id] = -100
-
-        inputs["labels"] = labels
+        build_distillation_inputs(
+            inputs, generated_ids, generated_attention_mask, self.processing_class.pad_token_id
+        )
 
         # Log prompt and completion texts
-        self._textual_logs["prompt"].extend(gather_object(prompt_texts))
-        self._textual_logs["completion"].extend(gather_object(completion_texts))
+        all_prompts = gather_object(prompt_texts)
+        all_completions = gather_object(completion_texts)
+        self._textual_logs["prompt"].extend(all_prompts)
+        self._textual_logs["completion"].extend(all_completions)
 
-        # Collect generation outputs for saving
-        for prompt, completion in zip(prompt_texts, completion_texts):
-            self._generation_outputs_buffer.append(
-                {"step": self.state.global_step, "prompt": prompt, "completion": completion}
-            )
+        # global_step is incremented by Trainer after this update. Only rank
+        # zero writes this buffer, but it must include the other ranks' data.
+        update = self.state.global_step + 1
+        if self.accelerator.is_main_process:
+            for prompt, completion in zip(all_prompts, all_completions, strict=True):
+                self._generation_outputs_buffer.append(
+                    {"step": update, "prompt": prompt, "completion": completion}
+                )
 
         # Occasionally print student's generation with 1% probability
         if random.random() < 0.01:
@@ -1966,15 +1922,16 @@ class OPSDTrainer(SFTTrainer):
 
         # Save generation outputs every N steps
         if (
-            self.state.global_step > 0
-            and self.state.global_step % self._generation_save_frequency == 0
+            (update % self._generation_save_frequency == 0 or update == self.state.max_steps)
             and self.accelerator.sync_gradients
         ):
-            self._save_generation_outputs(self.state.global_step)
+            self._save_generation_outputs(update)
 
         loss_scalar = float(loss.detach())
         ga = max(1, int(self.args.gradient_accumulation_steps))
-        step_equiv = 1.0 / ga
+        # ES returns once for the entire accumulated population. Gradient
+        # training returns a scaled loss for each individual microbatch.
+        step_equiv = 1.0 if self.use_es else 1.0 / ga
 
         if on_policy:
             self._on_policy_loss_total += loss_scalar
@@ -1991,6 +1948,8 @@ class OPSDTrainer(SFTTrainer):
         }  # average the metrics
 
         if mode == "train":
+            if self.use_es:
+                logs["es_lr_scale"] = self.es_lr_scale
             device = self.accelerator.device if hasattr(self.accelerator, "device") else torch.device("cpu")
             # Track on/off-policy loss statistics
             vec = torch.tensor(

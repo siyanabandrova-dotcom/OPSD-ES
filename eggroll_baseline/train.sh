@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Vanilla EGGROLL AIME baseline: 512 antithetic pairs (1024 members) on 8 GPUs.
-# Each perturbation does a full boxed-correctness rollout on 32 OpenThoughts prompts.
+# The 1024 members are split across 32 prompts: 32 correctness rollouts per prompt.
 set -uo pipefail
+SEED="${SEED:-42}"
+export NPROC="${NPROC:-8}"
+TOKEN_CLIP="${TOKEN_CLIP:-0.05}"
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SRC/.." && pwd)"
 VENV="${VENV:-$REPO/.venv}"
 EVAL_VENV="${EVAL_VENV:-$VENV}"
 MODEL="${MODEL:-Qwen/Qwen3-1.7B}"
-RUN_NAME="${RUN_NAME:-eggroll-baseline-tmoff2048-$(date +%Y%m%d-%H%M%S)}"
+RUN_NAME="${RUN_NAME:-eggroll-baseline-tmoff1024-seed${SEED}-$(date +%Y%m%d-%H%M%S)}"
 LOCAL_RUN="${LOCAL_RUN:-$SRC/runs/${RUN_NAME}}"
 PERSIST_RUN="${PERSIST_RUN:-$LOCAL_RUN}"
 HOST="$(hostname -s)"
@@ -29,6 +32,8 @@ date -Is > "$PERSIST_RUN/pipeline-start.txt"
   echo "VENV=$VENV"
   echo "EVAL_VENV=$EVAL_VENV"
   echo "MODEL=$MODEL"
+  echo "SEED=$SEED"
+  echo "TOKEN_CLIP=$TOKEN_CLIP"
   echo "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
   echo "LOCAL_RUN=$LOCAL_RUN"
   echo "PERSIST_RUN=$PERSIST_RUN"
@@ -40,7 +45,7 @@ cp -a "$0" "$PERSIST_RUN/train.sh"
 echo "PIPELINE_START host=$HOST gpus=$CUDA_VISIBLE_DEVICES run=$RUN_NAME at=$(date -Is)"
 
 cd "$SRC"
-"$VENV/bin/torchrun" --standalone --nproc_per_node=8 \
+"$VENV/bin/torchrun" --standalone --nproc_per_node="$NPROC" \
   "$SRC/eggroll_opsd_shared_rollout_population_scaled_train.py" \
   --model "$MODEL" \
   --output-dir "$LOCAL_RUN" \
@@ -53,14 +58,14 @@ cd "$SRC"
   --sigma 0.001 \
   --learning-rate 0.2 \
   --noise-rank 1 \
-  --seed 42 \
-  --max-completion-length 2048 \
+  --seed "$SEED" \
+  --max-completion-length 1024 \
   --max-prompt-length 18976 \
   --temperature 1.1 \
   --top-p 0.95 \
   --top-k 20 \
   --kl-temperature 1.1 \
-  --token-clip 0.05 \
+  --token-clip "$TOKEN_CLIP" \
   --checkpoint-every 25
 train_rc=$?
 echo "TRAIN_EXIT rc=$train_rc at=$(date -Is)"

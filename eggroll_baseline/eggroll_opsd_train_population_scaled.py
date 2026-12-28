@@ -28,6 +28,7 @@ import json
 import math
 import os
 import random
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,12 +40,12 @@ import torch.nn.functional as F
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-try:
-    from math_verify import parse as parse_math
-    from math_verify import verify as verify_math
-except ImportError:
-    parse_math = None
-    verify_math = None
+# This script can be launched directly from the baseline directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from opsd_es.generation_utils import generated_completions, rollout_eos_ids
+
+from math_verify import parse as parse_math
+from math_verify import verify as verify_math
 
 
 TARGET_MODULES = {
@@ -331,11 +332,16 @@ def extract_boxed_answer(text: str) -> str | None:
 
 def grade_answer(predicted: str | None, ground_truth: str) -> bool:
     """Same math_verify grader as eval/evaluate_math.py."""
-    if predicted is None:
+    if predicted is None or ground_truth is None:
         return False
+    predicted, ground_truth = str(predicted).strip(), str(ground_truth).strip()
+    if not predicted or not ground_truth:
+        return False
+    # Math-Verify can return empty parse lists for valid text and LaTeX.
+    # An exact, nonempty answer must still earn the correctness reward.
+    if predicted == ground_truth:
+        return True
     try:
-        if parse_math is None or verify_math is None:
-            raise RuntimeError("math_verify is unavailable")
         if "$" not in predicted:
             predicted = f"${predicted}$"
         if "$" not in ground_truth:
@@ -349,15 +355,18 @@ def grade_answer(predicted: str | None, ground_truth: str) -> bool:
         return pred_norm == gt_norm
 
 
-def ground_truth_from_solution(solution: str) -> str:
+def ground_truth_from_solution(solution: str, answer=None) -> str:
+    """Never use a full reasoning transcript as the expected answer."""
     boxed = extract_boxed_answer(solution)
-    return boxed if boxed is not None else solution
+    if boxed:
+        return boxed
+    return str(answer).strip() if answer is not None else ""
 
 
 def boxed_correctness_reward(tokenizer, completion: torch.Tensor, ground_truth: str) -> tuple[float, float]:
     text = tokenizer.decode(completion, skip_special_tokens=True)
     predicted = extract_boxed_answer(text)
-    formatted = 0.0 if predicted is None else 1.0
+    formatted = float(bool(predicted))
     reward = 1.0 if grade_answer(predicted, ground_truth) else 0.0
     return reward, formatted
 
@@ -400,6 +409,7 @@ def generate_student_from_ids(
 ) -> list[torch.Tensor]:
     torch.manual_seed(sample_seed)
     torch.cuda.manual_seed(sample_seed)
+    eos_ids = rollout_eos_ids(model, tokenizer)
     output = model.generate(
         input_ids=input_ids,
         attention_mask=attention_mask,
@@ -410,27 +420,9 @@ def generate_student_from_ids(
         max_new_tokens=max_completion_length,
         use_cache=True,
         pad_token_id=tokenizer.pad_token_id,
-        eos_token_id=tokenizer.eos_token_id,
+        eos_token_id=eos_ids or None,
     )
-    padded_prompt_length = input_ids.shape[1]
-    completions = []
-    eos_token_id = tokenizer.eos_token_id
-    pad_token_id = tokenizer.pad_token_id
-    for row in output:
-        completion = row[padded_prompt_length:]
-        # ``generate`` right-pads finished rows to the longest completion in
-        # the batch.  Those padding tokens are not part of the trajectory and
-        # must not enter either the reported length or privileged KL fitness.
-        if eos_token_id is not None:
-            eos_positions = (completion == eos_token_id).nonzero(as_tuple=False)
-            if eos_positions.numel():
-                completion = completion[: int(eos_positions[0].item()) + 1]
-        if pad_token_id is not None and pad_token_id != eos_token_id:
-            pad_positions = (completion == pad_token_id).nonzero(as_tuple=False)
-            if pad_positions.numel():
-                completion = completion[: int(pad_positions[0].item())]
-        completions.append(completion.detach())
-    return completions
+    return generated_completions(output, input_ids.shape[1], eos_ids, tokenizer.pad_token_id)
 
 
 @torch.inference_mode()
@@ -485,7 +477,8 @@ def clipped_forward_kl(
         s = F.log_softmax(student_logits[start:stop] / temperature, dim=-1)
         t = F.log_softmax(teacher_logits[start:stop] / temperature, dim=-1)
         pointwise = F.kl_div(s, t, reduction="none", log_target=True)
-        pointwise = pointwise.clamp(max=token_clip)
+        if token_clip > 0:
+            pointwise = pointwise.clamp(max=token_clip)
         total += pointwise.float().sum()
         del s, t, pointwise
     return float((total / max(token_count, 1)).item())
@@ -556,6 +549,8 @@ def apply_eggroll_update(
     rank: int,
     device: torch.device,
 ) -> tuple[float, float]:
+    # Transfer once instead of synchronizing the GPU for every score.
+    normalized_fitness = normalized_fitness.detach().cpu()
     groups, population_members = normalized_fitness.shape
     if groups < 1:
         raise ValueError("EGGROLL requires at least one prompt group")
@@ -637,6 +632,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.token_clip < 0:
+        raise ValueError("token-clip must be nonnegative (0 disables clipping)")
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size < 2 or world_size % 2:

@@ -24,6 +24,10 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 
 mkdir -p "$PERSIST_RUN" "$LOCAL_RUN"
 
+has_weights() {
+  [[ -f "$1/model.safetensors" || -f "$1/model.safetensors.index.json" ]]
+}
+
 wait_gpus_free() {
   local i n
   for i in $(seq 1 45); do
@@ -40,40 +44,8 @@ wait_gpus_free() {
   return 1
 }
 
-reap_eval_workers() {
-  python3 - <<'PY'
-import os, signal, time
-needles = ("evaluate_math.py", "VllmWorker", "EngineCore")
-me = os.getpid()
-killed = []
-for name in os.listdir("/proc"):
-    if not name.isdigit():
-        continue
-    pid = int(name)
-    if pid == me:
-        continue
-    try:
-        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace")
-        uid = os.stat(f"/proc/{pid}").st_uid
-    except OSError:
-        continue
-    if uid != os.getuid():
-        continue
-    if any(n in cmd for n in needles):
-        try:
-            os.kill(pid, signal.SIGTERM)
-            killed.append(pid)
-        except OSError:
-            pass
-time.sleep(3)
-for pid in killed:
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
-print("REAPED", killed)
-PY
-}
+# Never terminate other evaluation processes on a shared host.
+
 
 write_table() {
   "$VENV/bin/python" - <<'PY' "$PERSIST_RUN/eval-ckpts-25-50-75-100-summary.json" $EVAL_STEPS
@@ -112,9 +84,9 @@ for step in $EVAL_STEPS; do
   step4="$(printf '%04d' "$step")"
   ckpt="$LOCAL_RUN/checkpoint-${step4}"
   # persist copies used the 4-digit names; scratch does too
-  if [[ ! -f "$ckpt/model.safetensors" ]]; then
+  if ! has_weights "$ckpt"; then
     alt="$LOCAL_RUN/checkpoint-${step}"
-    if [[ -f "$alt/model.safetensors" ]]; then
+    if has_weights "$alt"; then
       ckpt="$alt"
     fi
   fi
@@ -126,7 +98,7 @@ for step in $EVAL_STEPS; do
     echo "EVAL_SKIP step=$step already have $summary"
     continue
   fi
-  if [[ ! -f "$ckpt/model.safetensors" ]]; then
+  if ! has_weights "$ckpt"; then
     echo "EVAL_MISSING step=$step dir=$ckpt"
     fail=1
     continue
@@ -135,7 +107,6 @@ for step in $EVAL_STEPS; do
   attempt=1
   step_ok=0
   while (( attempt <= MAX_RETRIES )); do
-    reap_eval_workers
     wait_gpus_free || true
     echo "EVAL_START step=$step attempt=$attempt/$MAX_RETRIES ckpt=$ckpt util=$GPU_MEM_UTIL at=$(date -Is)"
     "$VENV/bin/python" evaluate_math.py \
@@ -160,7 +131,6 @@ for step in $EVAL_STEPS; do
     if [[ -f "$log" ]]; then
       cp -a "$log" "${log}.attempt${attempt}" || true
     fi
-    reap_eval_workers
     sleep 10
     attempt=$((attempt + 1))
   done

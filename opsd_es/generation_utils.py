@@ -21,6 +21,39 @@ def collect_stop_token_ids(pad_token_id, eos_token_id) -> list[int]:
     return sorted(ids)
 
 
+def rollout_eos_ids(model, tokenizer):
+    """Keep all model stop IDs. Qwen3 uses both end-of-message and end-of-text."""
+    configured = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    return collect_stop_token_ids(tokenizer.eos_token_id, configured)
+
+
+def generated_completions(output, prompt_width, eos_ids, pad_id):
+    """Count the first sampled stop, even if it is also used for later padding."""
+    tokens = output[:, prompt_width:]
+    if not tokens.shape[1]:
+        raise ValueError("Generation returned no completion tokens")
+    _, mask = truncate_after_stop(tokens, eos_ids, pad_id)
+    return [row[:n].detach() for row, n in zip(tokens, mask.sum(dim=1).tolist())]
+
+
+def completion_logits(model, input_ids, attention_mask, prompt_width):
+    """Return causal predictions from prompt_width - 1 through the penultimate token.
+
+    With right padding, use the shortest prompt width and offset each row's
+    completion inside this common window. Do not materialize the vocabulary
+    projection for a long privileged prompt on Qwen3.
+    """
+    count = input_ids.shape[1] - prompt_width + 1
+    if prompt_width < 1 or count < 2:
+        raise ValueError("Scoring requires both a prompt and a completion")
+    config = getattr(getattr(model, "module", model), "config", None)
+    kwargs = {"logits_to_keep": count} if getattr(config, "model_type", None) == "qwen3" else {}
+    logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **kwargs).logits
+    if logits.shape[1] < count:
+        raise ValueError("Model returned too few logits for the completion")
+    return logits[:, -count:-1, :]
+
+
 def repad_sequences(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor | None,
@@ -104,3 +137,24 @@ def trim_token_list_after_stop(token_ids: list[int], stop_token_ids: Iterable[in
         if int(token) in stops:
             return token_ids[: idx + 1]
     return list(token_ids)
+
+
+def build_distillation_inputs(inputs, generated_ids, generated_mask, pad_token_id):
+    """Align the same completion with the last real token of both prompts."""
+    width = inputs["student_prompt_length"]
+    completion = generated_ids[:, width:]
+    mask = generated_mask[:, width:]
+    if completion.shape[1] == 0 or not mask.any(dim=1).all():
+        raise ValueError("Empty on-policy completion cannot be scored")
+    for role in ("student", "teacher"):
+        ids = inputs[f"{role}_prompts"]
+        attention = inputs[f"{role}_prompt_attention_mask"]
+        # The logits at prompt_width - 1 predict the first completion token.
+        # Right padding here would score that token from a padding position.
+        if ids.size(0) > 1:
+            ids, attention = repad_sequences(ids, attention, pad_token_id, "left", ids.shape[1])
+        inputs[f"{role}_input_ids"] = torch.cat([ids, completion], dim=1)
+        inputs[f"{role}_attention_mask"] = torch.cat([attention, mask], dim=1)
+    labels = torch.full_like(inputs["student_input_ids"], -100)
+    labels[:, width:] = completion.masked_fill(~mask.bool(), -100)
+    inputs["labels"] = labels

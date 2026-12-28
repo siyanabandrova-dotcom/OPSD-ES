@@ -1,0 +1,12 @@
+# Versions used for the matched protocol checks on Python 3.11 / CUDA 12.8.
+torch==2.8.0
+transformers==4.57.1
+datasets==3.6.0
+vllm==0.11.0
+math_verify==0.8.0
+accelerate==1.11.0
+trl==0.26.0
+peft==0.17.1
+wandb
+safetensors
+tqdm
