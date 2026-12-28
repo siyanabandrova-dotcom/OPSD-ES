@@ -125,6 +125,7 @@
   "historical_evaluation": {
     "1.7b": {
       "wall_seconds": 20574,
+      "longest_dataset_seconds": 7036,
       "gpus": 2,
       "layout": "two independent TP=1 shards",
       "date": "2026-10-26/27",
@@ -139,6 +140,7 @@
     },
     "4b": {
       "wall_seconds": 29489,
+      "longest_dataset_seconds": 11115,
       "generation_seconds": 29364,
       "gpus": 2,
       "layout": "TP=2",

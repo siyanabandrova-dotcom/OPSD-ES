@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -35,14 +36,17 @@ class StageTests(unittest.TestCase):
 
     def test_a100_wrapper(self):
         project = Path(__file__).resolve().parents[1]
-        env = dict(os.environ, RUN_ROOT=str(self.root), CUDA_VISIBLE_DEVICES="")
+        env = dict(os.environ, RUN_ROOT=str(self.root), CUDA_VISIBLE_DEVICES="", EVAL_WORKERS="4")
         def commands(*args):
             return subprocess.check_output(["bash", "run_all.sh", *args, "--dry-run"],
                                            cwd=project, env=env, text=True)
         for stage, counts in [("probe", (2, 0)), ("main", (10, 102)), ("ablations", (8, 96))]:
             self.assertEqual(self.counts(commands(stage)), counts)
-        output = commands()
+        self.assertEqual(commands(), commands("main"))
+        output = commands("all")
         self.assertEqual(self.counts(output), (18, 198))
+        for pair in ("0,1", "2,3", "4,5", "6,7"):
+            self.assertIn(f"CUDA_VISIBLE_DEVICES={pair}", output)
         jobs = [shlex.split(line) for line in output.splitlines() if " -m torch.distributed.run " in line]
         for i, job in enumerate(jobs):
             def value(flag):
@@ -54,22 +58,44 @@ class StageTests(unittest.TestCase):
                 self.assertIn("--skip-save" if direct else "--skip_final_save", job)
                 self.assertIn("/probe/4b/", value("--output-dir" if direct else "--output_dir"))
             if direct:
-                self.assertEqual(value("--tensorized-members-per-wave-per-gpu"), "2")
-                self.assertEqual(value("--tensorized-prompt-microbatch-size"), "1")
+                self.assertEqual(value("--tensorized-members-per-wave-per-gpu"), "8")
+                opsd = Path(value("--standalone")).parent.name == "opsd_es"
+                micro = "1" if "Qwen/Qwen3-4B" in job else ("2" if opsd else "4")
+                self.assertEqual(value("--tensorized-prompt-microbatch-size"), micro)
                 self.assertEqual(value("--score-microbatch-size"), "1")
                 self.assertEqual(value("--pairs"), "512")
                 self.assertEqual(value("--prompt-groups"), "32")
-                if Path(value("--standalone")).parent.name == "opsd_es":
-                    self.assertEqual(value("--generate-microbatch-size"), "1")
-                else:
-                    self.assertNotIn("--generate-microbatch-size", job)
+                self.assertNotIn("--generate-microbatch-size", job)
             else:
                 self.assertEqual(value("--per_device_train_batch_size"), "1")
                 self.assertEqual(value("--gradient_accumulation_steps"), "4")
                 if "--use_es" in job:
-                    self.assertEqual(value("--es_wave_size"), "2")
+                    self.assertEqual(value("--es_wave_size"), "8")
                     self.assertEqual(value("--es_population"), "1024")
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_parallel_eval_uses_disjoint_devices_and_propagates_errors(self):
+        run = run_suite.run
+        args = run.parser().parse_args(["--method", "es", "--size", "4b", "--eval-workers", "4"])
+        env = {"CUDA_VISIBLE_DEVICES": "4,5,6,7,0,1,2,3"}
+        groups = run.evaluation_groups(args, env)
+        self.assertEqual(groups, ["4,5", "6,7", "0,1", "2,3"])
+        for invalid in ("", "0,1", "0,1,2,3,4,5,6,0"):
+            with self.assertRaises(ValueError):
+                run.evaluation_groups(args, {"CUDA_VISIBLE_DEVICES": invalid})
+        barrier = threading.Barrier(4, timeout=5)
+        seen = []
+        def fake(cmd, folder, name, gpus, dry, local):
+            seen.append((name, local["CUDA_VISIBLE_DEVICES"], gpus))
+            barrier.wait()
+        jobs = [([], f"job{i}") for i in range(12)]
+        with redirect_stdout(StringIO()), patch.object(run, "execute", side_effect=fake):
+            run.evaluate_jobs(jobs, args, self.root, env, groups)
+        self.assertCountEqual(seen, [(f"job{i}", groups[i % 4], 2) for i in range(12)])
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "4,5,6,7,0,1,2,3")
+        with redirect_stdout(StringIO()), patch.object(run, "execute", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                run.evaluate_jobs(jobs, args, self.root, env, groups)
 
     def test_failed_probe_stops_before_main(self):
         project = Path(__file__).resolve().parents[1]
@@ -157,3 +183,9 @@ class StageTests(unittest.TestCase):
             self.assertEqual((first["dataset_evaluations"], last["dataset_evaluations"]), (102, 96))
             for key in ("training_runs", "dataset_evaluations", "total_gpu_hours"):
                 self.assertAlmostEqual(first[key] + last[key], full[key])
+            main, follow, total = [cost.estimate(data, scenario, stage=s, single_node=True)
+                                   for s in ("main", "ablations", "all")]
+            self.assertGreater(main["evaluation_gpu_hours"], first["evaluation_gpu_hours"])
+            self.assertGreater(main["probe_gpu_hours"], 0)
+            self.assertEqual(follow["probe_gpu_hours"], 0)
+            self.assertAlmostEqual(main["total_gpu_hours"] + follow["total_gpu_hours"], total["total_gpu_hours"])

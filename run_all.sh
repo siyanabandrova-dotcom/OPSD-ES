@@ -6,8 +6,8 @@ python_bin=python
 if [[ -x .venv/bin/python ]]; then
     python_bin=.venv/bin/python
 fi
-root="${RUN_ROOT:-$PWD/runs/a100-40gb}"
-stage=all
+root="${RUN_ROOT:-$PWD/runs/a100-40gb-standard}"
+stage=main
 dry=()
 if [[ $# -gt 0 && $1 != --dry-run ]]; then
     stage=$1
@@ -22,8 +22,10 @@ if [[ $# -ne 0 || ! $stage =~ ^(probe|main|ablations|all)$ ]]; then
     exit 2
 fi
 
-settings=(--gpus 8 --eval-gpus 2 --wave-members 2 --prompt-microbatch 1
-          --teacher-microbatch 1 --generate-microbatch 1 --per-device-batch 1)
+# Keep the original per-model prompt and generation microbatches.
+settings=(--gpus 8 --eval-gpus 2 --eval-workers "${EVAL_WORKERS:-4}"
+          --wave-members 8 --teacher-microbatch 1 --per-device-batch 1)
+echo "Stage $stage. No automatic billing cap. Use a provider spending limit."
 if [[ $stage != ablations ]]; then
     echo "Checking 4B EggRoll and clipped OPSD-ES on eight GPUs, one update each."
     "$python_bin" experiments/run_suite.py --stage main --sizes 4b --seeds 42 \
@@ -36,7 +38,9 @@ fi
 
 "$python_bin" experiments/run_suite.py --stage "$stage" --run-root "$root" \
     "${settings[@]}" "${dry[@]}"
-if [[ $stage != main && ${#dry[@]} -eq 0 ]]; then
+if [[ $stage == main ]]; then
+    echo "Stopping after Table 1. Check remaining funds before running bash run_all.sh ablations."
+elif [[ ${#dry[@]} -eq 0 ]]; then
     "$python_bin" experiments/report.py "$root" > "$root/summary.md.tmp"
     mv "$root/summary.md.tmp" "$root/summary.md"
     "$python_bin" experiments/report.py "$root" --best > "$root/summary-best.md.tmp"

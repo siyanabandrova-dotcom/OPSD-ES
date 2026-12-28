@@ -86,11 +86,14 @@ storage or idle instance billing.
 
 Use the repository root and the environment above on a machine with eight
 visible GPUs. The launcher prefers `.venv/bin/python`, then `python` on PATH.
-Choose a fresh persistent directory. The default is `runs/a100-40gb`.
+Choose a fresh persistent directory. The default is `runs/a100-40gb-standard`.
+Set a provider spending limit before starting. The launcher cannot stop billing
+or release a rented machine. Terminate idle rentals at the end of each stage.
 
 ```bash
-export RUN_ROOT=/storage/opsd-a100-40gb
+export RUN_ROOT=/storage/opsd-a100-40gb-standard
 bash run_all.sh --dry-run
+python experiments/cost.py --single-node --stage main
 ```
 
 Choose **one** command for the intended scope.
@@ -98,8 +101,8 @@ Choose **one** command for the intended scope.
 | Command | Work scheduled |
 |---|---|
 | `bash run_all.sh probe` | One full-size 4B EggRoll update and one clipped 4B OPSD-ES update, then stop |
-| `bash run_all.sh main` | Run those checks and continue through Table 1 only |
-| `bash run_all.sh` | Run the checks, Table 1, gradient OPSD and no-clip in order |
+| `bash run_all.sh` or `bash run_all.sh main` | Run those checks and stop after Table 1 |
+| `bash run_all.sh all` | Run the checks, Table 1, gradient OPSD and no-clip in order. May exceed $2,000 |
 | `bash run_all.sh ablations` | After a completed main stage, revalidate Table 1 and run the follow-ups |
 
 Both checks use seed 42, population 1024 and 32 prompts. They write separate
@@ -109,19 +112,21 @@ skipped on rerun. An interrupted training job needs manual recovery. A single
 successful update cannot guarantee memory for later prompts, checkpoint
 writes, gradient training or evaluation. No A100 runs have been verified.
 
-The profile sets the smallest supported wave of two opposite perturbations,
-one prompt per microbatch, one teacher example per microbatch and one example
-per device for the HF trainers. Direct 1.7B OPSD-ES also generates one rollout
-at a time. 4B OPSD-ES already scores one member per forward. The change is
-most substantial for EggRoll, whose concurrent generations drop from 32 to
-2 on 1.7B and from 8 to 2 on 4B. Grouping changes can change sampled tokens
-even at a fixed seed. Use this same profile for both stages and both seeds.
+The launcher uses the original wave of eight members. EggRoll uses prompt
+microbatches of four for 1.7B and one for 4B. OPSD-ES uses two for 1.7B and
+one for 4B. Direct 1.7B OPSD-ES generates up to four rollouts together.
+Teacher microbatch and HF per-device batch stay at one. These settings carry
+a higher risk of running out of memory, particularly on 4B EggRoll.
 
-**Budget warning.** The smaller batches can increase runtime substantially.
-The previous cost estimates use different batch sizes and exclude the two
-checks. All eight GPUs may be billed while two evaluate. The launcher has
-no automatic cost limit. It writes `table1.md` before follow-ups and
-`summary.md` and `summary-best.md` after both stages.
+Each checkpoint evaluation still uses two GPUs. Four independent processes
+can run concurrently on disjoint pairs, with three processes for Base.
+The launcher waits for all evaluations before starting the next training.
+The caller's visible GPU ordering is preserved. To run evaluations serially
+use `EVAL_WORKERS=1 bash run_all.sh main`. This may leave six billed GPUs idle.
+
+The [budget scenarios](BENCHMARKS.md#single-node-estimates) assume balanced
+evaluation times and include the two checks. The launcher writes `table1.md`
+before follow-ups and `summary.md` and `summary-best.md` after both stages.
 
 ## Run Table 1 first
 
@@ -160,13 +165,8 @@ Markdown report exists. Regenerate the report alone with the following command.
 
 ## Separate allocations to reduce idle GPU charges
 
-The commands below use the original batch sizes. To use the same low-memory
-training settings as `run_all.sh`, add `--wave-members 2 --prompt-microbatch 1
---teacher-microbatch 1 --generate-microbatch 1 --per-device-batch 1` to both
-training commands. Use the same run root for all four commands.
-
-A combined run uses only two of the eight GPUs during evaluation by default.
-If billed for all eight, use the four commands below in order. Release each
+Direct calls to `run_suite.py` default to one evaluation at a time.
+If renting GPUs separately, use the four commands below in order. Release each
 allocation before switching and keep the same storage and environment paths.
 Run each training command with eight visible GPUs and each evaluation command
 with two. Check the first report and the budget before renting more GPUs.

@@ -17,7 +17,8 @@ SCENARIOS = {
 }
 
 
-def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.20, stage="all"):
+def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.20, stage="all",
+             single_node=False):
     """100 updates; N=1024, 32 prompts. GPU-hours count occupied GPUs."""
     s = scenario["speedup"]
     g = training_gpus
@@ -63,8 +64,19 @@ def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.2
     eval_4090 = sum(v["wall_seconds"] * v["gpus"] / 3600
                     for v in data["historical_evaluation"].values())
     evaluation = eval_4090 * models_evaluated_per_size / s
-    subtotal = sum(training.values()) + evaluation
+    probes = 0.0
+    if single_node:
+        if training_gpus != 8 or checkpoints != 4 or seeds != 2:
+            raise ValueError("run_all.sh uses eight GPUs, four checkpoints and two seeds")
+        # 12 jobs per run split evenly among four pairs. Each pair gets all three
+        # datasets. Base has only three jobs, so charge through the slowest one.
+        if stage != "ablations":
+            probes = (es4_seconds + egg4_seconds) * g / 3600
+            longest = sum(v["longest_dataset_seconds"] for v in data["historical_evaluation"].values())
+            evaluation += (g * longest / 3600 - eval_4090) / s
+    subtotal = sum(training.values()) + evaluation + probes
     return {"training_gpu_hours": training, "evaluation_gpu_hours": evaluation,
+            "probe_gpu_hours": probes,
             "reserve_gpu_hours": subtotal * reserve, "total_gpu_hours": subtotal * (1 + reserve),
             "training_runs": len(training) * seeds,
             "dataset_evaluations": 2 * 3 * models_evaluated_per_size}
@@ -73,6 +85,7 @@ def estimate(data, scenario, checkpoints=4, seeds=2, training_gpus=8, reserve=.2
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--stage", choices=["main", "ablations", "all"], default="all")
+    p.add_argument("--single-node", action="store_true", help="Model run_all.sh with four simultaneous TP=2 jobs")
     p.add_argument("--checkpoints", type=int, choices=[1, 4], default=4)
     p.add_argument("--seeds", type=int, default=2)
     p.add_argument("--training-gpus", type=int, choices=[1, 2, 4, 8, 16, 32], default=8)
@@ -83,6 +96,8 @@ def main():
     p.add_argument("--es4-update-seconds", type=float, help="Override replicated update time per A100 step")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
+    if a.single_node and (a.training_gpus, a.checkpoints, a.seeds) != (8, 4, 2):
+        p.error("--single-node requires eight GPUs, four checkpoints and two seeds")
     if a.seeds < 1 or a.reserve < 0 or min(a.price, a.price_high) <= 0:
         p.error("seeds/prices must be positive and reserve nonnegative")
     if a.speedup is not None and a.speedup <= 0:
@@ -97,7 +112,8 @@ def main():
             assumptions["speedup"] = a.speedup
         if a.es4_update_seconds is not None:
             assumptions["es4_update_seconds"] = a.es4_update_seconds
-        result = estimate(data, assumptions, a.checkpoints, a.seeds, a.training_gpus, a.reserve, a.stage)
+        result = estimate(data, assumptions, a.checkpoints, a.seeds, a.training_gpus, a.reserve, a.stage,
+                          single_node=a.single_node)
         result["assumptions"] = assumptions
         result["cost_low"] = result["total_gpu_hours"] * a.price
         result["cost_high"] = result["total_gpu_hours"] * a.price_high
@@ -106,11 +122,13 @@ def main():
         print(json.dumps(rows, indent=2))
         return
     print("Unvalidated planning scenarios; the cautious scenario is NOT an upper bound.")
+    if a.single_node:
+        print("Single node, four GPU pairs. Training includes applicable probes. Assumes balanced checkpoint jobs.")
     print(f"{a.stage} stage, {a.seeds} seeds, {a.checkpoints} checkpoint(s), 100 training steps, {a.reserve:.0%} reserve")
     print(f"\n| Scenario | Training GPU-h | Evaluation GPU-h | With reserve | ${a.price:.2f}/h | ${a.price_high:.2f}/h |")
     print("|---|---:|---:|---:|---:|---:|")
     for name, r in rows.items():
-        print(f"| {name} | {sum(r['training_gpu_hours'].values()):.0f} | {r['evaluation_gpu_hours']:.0f} | "
+        print(f"| {name} | {sum(r['training_gpu_hours'].values()) + r['probe_gpu_hours']:.0f} | {r['evaluation_gpu_hours']:.0f} | "
               f"{r['total_gpu_hours']:.0f} | ${r['cost_low']:.0f} | ${r['cost_high']:.0f} |")
 
 

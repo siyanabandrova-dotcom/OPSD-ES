@@ -1,9 +1,8 @@
 # Timing evidence and A100 40 GB planning
 
-The following projections use the original training batch sizes.
-The separate `run_all.sh` profile reduces concurrency and adds two 4B
-checks. Its total cost is unknown. A single eight-GPU rental may also
-charge for six idle GPUs during each evaluation.
+The `run_all.sh` wrapper uses the original training batch sizes, two 4B
+checks and parallel evaluation. See [single-node estimates](#single-node-estimates)
+for the expected charges on an eight-GPU rental.
 
 Measured on **radicho, RTX 4090 24 GB**, on December 27–28, 2026 (Europe/Sofia). No A100 has been
 measured. These short probes validate only the paths/workloads listed below.
@@ -123,7 +122,32 @@ FP32 kernels, communication and generation batch shapes can eliminate that
 advantage or make A100 slower. Sources: [A100 datasheet](https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-us-nvidia-1758950-r4-web.pdf)
 and [Ada architecture whitepaper, specifications](https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf).
 
-## Working budget, including 20% reserve
+## Single-node estimates
+
+The default `bash run_all.sh` stops after Table 1. Set a provider spending
+limit before starting and release the rental when finished. The script does
+not enforce billing limits. Use these commands for the eight-GPU wrapper.
+
+```bash
+python experiments/cost.py --single-node --stage main
+python experiments/cost.py --single-node --stage all
+```
+
+| Middle scenario with 20% reserve | GPU-hours | $1.10/h | $2.20/h |
+|---|---:|---:|---:|
+| Through Table 1 | 1,120 | $1,232 | $2,464 |
+| Including all follow-ups | 2,085 | $2,294 | $4,588 |
+
+This model adds one training step for each 4B main method. It assigns twelve
+checkpoint evaluations per training run to four pairs of GPUs. Each pair gets
+one job per dataset. For Base, three pairs run concurrently and the node is
+billed through the longest dataset in each size. The estimate assumes comparable
+checkpoint lengths, no slowdown from concurrent execution and no idle time
+between jobs. Longer generations, shared storage contention, setup and retries
+could exceed the reserve. The A100 throughput and parallel evaluations are
+unverified. A $2,000 budget could run out before Table 1 is complete.
+
+## Separate allocations including 20% reserve
 
 | Evaluation plan | Scenario | A100 GPU-hours | At $1.10/GPU-h | At $2.20/GPU-h |
 |---|---|---:|---:|---:|

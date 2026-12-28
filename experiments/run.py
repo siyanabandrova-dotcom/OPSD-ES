@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +33,7 @@ def parser():
     p.add_argument("--master-addr", default=os.environ.get("MASTER_ADDR"))
     p.add_argument("--master-port", type=int, default=29511)
     p.add_argument("--eval-gpus", type=int, default=2, help="vLLM tensor parallel size on one node")
+    p.add_argument("--eval-workers", type=int, default=1, help="Concurrent evaluations on disjoint GPU groups")
     p.add_argument("--eval-seed", type=int, default=1234, help="Fixed across methods and training seeds")
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--save-every", type=int, default=25)
@@ -59,6 +62,10 @@ def validate(a):
         raise ValueError("population must be even and >= 2")
     if a.save_every < 1 or a.eval_gpus < 1 or not 0 < a.eval_memory < 1:
         raise ValueError("save-every/eval-gpus must be positive; eval-memory must be in (0, 1)")
+    if a.eval_workers < 1 or (a.eval_workers > 1 and a.eval_workers * a.eval_gpus > a.gpus):
+        raise ValueError("Parallel evaluation needs eval-workers × eval-gpus devices on one node")
+    if len(set(a.eval_steps)) != len(a.eval_steps) or len(set(a.eval_datasets)) != len(a.eval_datasets):
+        raise ValueError("Duplicate evaluation steps or datasets would overwrite the same output")
     if a.eval_num_samples is not None and a.eval_num_samples < 1:
         raise ValueError("eval-num-samples must be positive")
     if a.prompt_microbatch is not None and a.prompt_microbatch < 1:
@@ -193,11 +200,55 @@ def execute(cmd, run, name, gpus, dry=False, env=None):
         raise RuntimeError(f"Command failed ({result.returncode}); see {run / (name + '.log')}")
 
 
+def evaluation_groups(a, env):
+    """Keep the caller's device ordering, including scheduler-provided GPU UUIDs."""
+    if a.eval_workers == 1:
+        return [None]
+    required = a.eval_workers * a.eval_gpus
+    visible = env.get("CUDA_VISIBLE_DEVICES")
+    if visible is None or (not visible and a.dry_run):
+        devices = [str(i) for i in range(required)]
+    else:
+        devices = [d.strip() for d in visible.split(",")][:required]
+    if len(set(devices)) != required or any(d in ("", "-1") for d in devices):
+        raise ValueError(f"Expected {required} distinct visible GPUs for evaluation")
+    return [",".join(devices[i:i+a.eval_gpus]) for i in range(0, required, a.eval_gpus)]
+
+
+def evaluate_jobs(jobs, a, run, env, groups):
+    """Run tasks serially per device group and join all workers before reporting."""
+    stopped = threading.Event()
+
+    def worker(index):
+        local = env.copy()
+        devices = groups[index]
+        if devices is not None:
+            local["CUDA_VISIBLE_DEVICES"] = devices
+        for cmd, name in jobs[index::len(groups)]:
+            if stopped.is_set():
+                return
+            if devices is not None:
+                print(f"{name} on CUDA_VISIBLE_DEVICES={devices}", flush=True)
+            try:
+                execute(cmd, run, name, a.eval_gpus, a.dry_run, local)
+            except Exception:
+                stopped.set()
+                raise
+
+    if a.dry_run or len(groups) == 1:
+        for index in range(len(groups)):
+            worker(index)
+    else:
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            list(pool.map(worker, range(len(groups))))
+
+
 def main(argv=None):
     a = parser().parse_args(argv)
     validate(a)
     model, run = paths(a)
     env = dict(os.environ)
+    groups = evaluation_groups(a, env) if a.phase != "train" else []
     env.setdefault("WANDB_MODE", "disabled")
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -255,6 +306,7 @@ def main(argv=None):
         if a.method == "gradient" and training[training.index(model_flag) + 1] != model:
             raise ValueError("Evaluation must use the same starting --model as training")
     steps = [None] if a.method == "base" else a.eval_steps
+    jobs = []
     for step in steps:
         base = model
         extra = []
@@ -296,7 +348,8 @@ def main(argv=None):
                 continue
             if not a.dry_run:
                 eval_config.write_text(json.dumps(cmd, indent=2) + "\n")
-            execute(cmd, run, f"eval-{dataset}-{tag}", a.eval_gpus, a.dry_run, env)
+            jobs.append((cmd, f"eval-{dataset}-{tag}"))
+    evaluate_jobs(jobs, a, run, env, groups)
     if a.method != "base" and a.eval_num_samples is None:
         execute([sys.executable, str(ROOT / "report_best_avg12.py"), str(run), *a.eval_datasets,
                  "--", *map(str, a.eval_steps)], run, "report", 0, a.dry_run, env)
