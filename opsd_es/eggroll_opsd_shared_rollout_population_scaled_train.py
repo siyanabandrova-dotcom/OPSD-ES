@@ -153,7 +153,7 @@ def divergence_from_logits(
             log_target=True,
         )
         true_total += pointwise.float().sum()
-        clipped_total += pointwise.clamp(max=token_clip).float().sum()
+        clipped_total += (pointwise.clamp(max=token_clip) if token_clip > 0 else pointwise).float().sum()
         del student_log_probs, teacher_log_probs, pointwise
     denominator = max(token_count, 1)
     return (
@@ -194,7 +194,7 @@ def divergence_from_cpu_teacher_cache(
             log_target=True,
         )
         true_total += pointwise.float().sum()
-        clipped_total += pointwise.clamp(max=token_clip).float().sum()
+        clipped_total += (pointwise.clamp(max=token_clip) if token_clip > 0 else pointwise).float().sum()
         del student_log_probs, teacher_chunk, pointwise
     denominator = max(token_count, 1)
     return (
@@ -341,7 +341,7 @@ def tensorized_divergence_from_cpu_teacher_cache(
             log_target=True,
         )
         true_total += pointwise.float().sum(dim=(1, 2))
-        clipped_total += pointwise.clamp(max=token_clip).float().sum(dim=(1, 2))
+        clipped_total += (pointwise.clamp(max=token_clip) if token_clip > 0 else pointwise).float().sum(dim=(1, 2))
         del student_log_probs, teacher_chunk, pointwise
     denominator = max(token_count, 1)
     return clipped_total / denominator, true_total / denominator
@@ -534,6 +534,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.token_clip < 0:
+        raise ValueError("token-clip must be nonnegative (0 disables clipping)")
     local_rank = int(__import__("os").environ.get("LOCAL_RANK", "0"))
     world_size = int(__import__("os").environ.get("WORLD_SIZE", "1"))
     if args.pairs % world_size:
@@ -575,7 +577,7 @@ def main() -> None:
                 {
                     **vars(args),
                     "world_size": world_size,
-                    "fitness": "negative_perturbed_clipped_kl",
+                    "fitness": "negative_perturbed_clipped_kl" if args.token_clip > 0 else "negative_perturbed_kl",
                     "center_kl_evaluations": 0,
                     "rollout_policy": "current_unperturbed_center",
                     "kl_direction": "teacher_to_student",

@@ -370,7 +370,8 @@ def clipped_forward_kl(
         s = F.log_softmax(student_logits[start:stop] / temperature, dim=-1)
         t = F.log_softmax(teacher_logits[start:stop] / temperature, dim=-1)
         pointwise = F.kl_div(s, t, reduction="none", log_target=True)
-        pointwise = pointwise.clamp(max=token_clip)
+        if token_clip > 0:
+            pointwise = pointwise.clamp(max=token_clip)
         total += pointwise.float().sum()
         del s, t, pointwise
     return float((total / max(token_count, 1)).item())
@@ -522,6 +523,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.token_clip < 0:
+        raise ValueError("token-clip must be nonnegative (0 disables clipping)")
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size < 2 or world_size % 2:
